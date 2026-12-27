@@ -386,7 +386,7 @@ static void _test_fill(int n, int first, int last) {
         memset(e,0,CPMFILE_ENTRY_SIZE);
         e[CPMFILE_OFS_USER]=TEST_USER1;
         char name[CPMFILE_NAME_LEN+1];
-        snprintf(name,sizeof(name),"F%07d   ",i);
+        snprintf(name,sizeof(name),"F%07d   ",i%10000000);
         memcpy(&e[CPMFILE_OFS_NAME],name,CPMFILE_NAME_LEN);
         for (int j=0;(j<CPMFILE_ENTRY_BLOCKS)&&(first>0)&&(b<last);j++,b++) {
             uint8_t* p=&e[CPMFILE_OFS_AL+CPMFILE_AL_SIZE*j];
