@@ -173,7 +173,7 @@ static void _test_panel(struct fm_panel* p, uint16_t n) {
     memset(g_test_v,0,sizeof(g_test_v));
     for (uint16_t i=0;i<n;i++) {
         char name[DIR_NAME_LEN+1];
-        snprintf(name,sizeof(name),"F%02u     %s",(unsigned)i,(i&1)?"COM":"TXT");
+        snprintf(name,sizeof(name),"F%02u     %s",(unsigned)(i%100),(i&1)?"COM":"TXT");
         memcpy(g_test_v[i].name,name,DIR_NAME_LEN);
         g_test_v[i].records=(uint16_t)i;
     }
