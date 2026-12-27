@@ -1,0 +1,22 @@
+# cpmtools disk definition of the Z80M disk images (CPMA.DSK .. CPMD.DSK)
+#
+#   cpmls -f z80m CPMA.DSK
+#   cpmcp -f z80m CPMA.DSK file.txt 0:
+#   cpmcp -f z80m CPMA.DSK 0:*.* outdir/
+#
+# Point cpmtools at this file (e.g. copy it next to its own diskdefs or set
+# the DISKDEFS environment variable, depending on the build).
+#
+# 1024 tracks x 32 sectors x 128 bytes = 4 MB, 4 KB blocks, 1024 directory
+# entries, no system tracks (the controller loads CP/M, not the disk).
+
+diskdef z80m
+  seclen 128
+  tracks 1024
+  sectrk 32
+  blocksize 4096
+  maxdir 1024
+  skew 0
+  boottrk 0
+  os 2.2
+end

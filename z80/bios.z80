@@ -1,0 +1,417 @@
+; *****************************************************************************
+; *** Z80M CP/M 2.2 BIOS                                                    ***
+; ***                                                                       ***
+; *** Sits at $FA00, right behind the DRI CCP ($E300) and BDOS ($EC06).     ***
+; *** Everything goes through the controller's I/O ports: console $01/$02,  ***
+; *** warm boot blocks $05, disks $06/$08-$0E with one sector in the        ***
+; *** scratchpad $80-$FF. Four disks A-D of 4 MB, no system tracks: the     ***
+; *** controller loads CP/M at cold boot, the BIOS reloads CCP+BDOS from    ***
+; *** the controller's flash at every warm boot. The controller patches the ***
+; *** console mask (conin_mask, conout_mask: 7 or 8 bit) from the setup.    ***
+; *****************************************************************************
+bios:			equ $FA00					; BIOS start (end of CCP+BDOS)
+	org bios
+
+; === Definitions =============================================================
+ccp:			equ $E300					; CCP (command processor)
+bdos:			equ $EC06					; BDOS entry
+io_buf_size:	equ 128						; bytes of the scratchpad = one sector
+cpm_blocks:		equ (bios-ccp)/io_buf_size	; CCP+BDOS in scratchpad blocks (46)
+
+; ### Page zero
+pz_jp_wboot:	equ $0000					; JP WBOOT
+pz_iobyte:		equ $0003					; IOBYTE
+pz_cdisk:		equ $0004					; current drive (low nibble), user (high)
+pz_jp_bdos:		equ $0005					; JP BDOS
+pz_dma:			equ $0080					; default DMA buffer
+op_jp:			equ $C3						; JP nn
+
+; ### CP/M values
+disks:			equ 4						; A-D
+cdisk_drive:	equ $0F						; drive bits of pz_cdisk
+cdisk_user:		equ $F0						; user bits of pz_cdisk
+chr_eof:		equ $1A						; ^Z, end of file
+write_dir:		equ 1						; WRITE type C: directory sector
+status_ready:	equ $FF						; LISTST: always ready
+iobyte_rdr:		equ $0C						; IOBYTE RDR: field (0 = TTY:, the console)
+iobyte_pun:		equ $30						; IOBYTE PUN: field (0 = TTY:, the console)
+iobyte_ur1:		equ $08						; RDR: = UR1: (value 2): the soft serial on JP5
+iobyte_up1:		equ $20						; PUN: = UP1: (value 2): the soft serial on JP5
+
+; ### IO Addresses (Z80M port table, see firmware/include/ioreq.h)
+io_console:		equ $01						; IN: byte ($00 = none), OUT: byte
+io_constat:		equ $02						; IN: $FF = byte waiting
+io_ser_on:		equ $03						; IN: soft serial $00 on, else off (setup)
+io_ser_stat:	equ $04						; IN: soft serial $FF = byte waiting
+io_cpm_block:	equ $05						; OUT n: CCP+BDOS block n -> scratchpad
+io_disk_sync:	equ $06						; OUT: write the disk buffer back
+io_disk:		equ $08						; IN: read (A = status), OUT: write
+io_disk_sel:	equ $09						; OUT: disk 0-3
+io_disk_trk_hi:	equ $0A						; OUT: track high byte
+io_disk_trk_lo:	equ $0B						; OUT: track low byte (takes it)
+io_disk_sec_hi:	equ $0C						; OUT: sector high byte
+io_disk_sec_lo:	equ $0D						; OUT: sector low byte (takes it)
+io_disk_status:	equ $0E						; IN: status of the last disk access
+io_ser:			equ $0F						; IN: soft serial byte, OUT: send
+io_buf:			equ $80						; $80-$FF: the scratchpad
+
+; *****************************************************************************
+; *** Jump Table                                                            ***
+; *****************************************************************************
+	jp boot									; $FA00 cold boot
+wboote:
+	jp wboot								; $FA03 warm boot
+	jp const
+	jp conin
+	jp conout
+	jp list
+	jp punch
+	jp reader
+	jp home
+	jp seldsk
+	jp settrk
+	jp setsec
+	jp setdma
+	jp read
+	jp write
+	jp listst
+	jp sectran
+
+; *****************************************************************************
+; *** Boot                                                                  ***
+; *****************************************************************************
+
+; ### Cold Boot: sign-on, IOBYTE, drive A:, into the CCP
+boot:
+	ld sp,pz_dma
+	ld hl,str_signon
+boot_print:
+	ld a,(hl)
+	or a
+	jr z,boot_done
+	ld c,a
+	call conout
+	inc hl
+	jr boot_print
+boot_done:
+	xor a
+	ld (pz_iobyte),a
+	ld (pz_cdisk),a
+	ld (var_dsk),a
+	jr gocpm
+
+; ### Warm Boot: write the disk buffer back, reload CCP+BDOS, into the CCP
+; The stack is set first: a program may end with any stack, and the CCP
+; would otherwise run on top of it.
+wboot:
+	ld sp,pz_dma
+	out (io_disk_sync),a
+	ld hl,ccp
+	ld d,0									; block number
+wboot_block:
+	ld a,d
+	out (io_cpm_block),a					; block d -> scratchpad
+	ld b,io_buf_size
+	ld c,io_buf
+wboot_copy:
+	in a,(c)
+	ld (hl),a
+	inc hl
+	inc c
+	djnz wboot_copy
+	inc d
+	ld a,d
+	cp cpm_blocks
+	jr nz,wboot_block
+
+; ### Page zero, default DMA, then the CCP with the current drive in C
+; The current drive must exist: after "Bdos Err On E: Select" the CCP has
+; already made E: current, and every warm boot would select it again.
+gocpm:
+	ld a,op_jp
+	ld (pz_jp_wboot),a
+	ld hl,wboote
+	ld (pz_jp_wboot+1),hl
+	ld (pz_jp_bdos),a
+	ld hl,bdos
+	ld (pz_jp_bdos+1),hl
+	ld bc,pz_dma
+	call setdma
+	ld a,(pz_cdisk)
+	and cdisk_drive
+	cp disks
+	jr nc,gocpm_drive_a
+	out (io_disk_sel),a
+	in a,(io_disk_status)
+	or a
+	jr z,gocpm_ccp
+gocpm_drive_a:
+	ld a,(pz_cdisk)							; drive A:, user number kept
+	and cdisk_user
+	ld (pz_cdisk),a
+gocpm_ccp:
+	ld a,(pz_cdisk)
+	ld c,a
+	jp ccp
+
+; *****************************************************************************
+; *** Character I/O                                                         ***
+; *****************************************************************************
+
+; ### Console Status
+; <a: $FF if a byte waits, else $00
+const:
+	in a,(io_constat)
+	ret
+
+; ### Console In: waits for a byte
+; <a: The byte, masked: AND $FF (8 bit) or AND $7F (7 bit), the operand
+; patched by the controller from the setup
+conin:
+	call conin_raw
+conin_mask:
+	and $FF									; operand patched (console bits)
+	ret
+
+; ### Console In, not masked (READER on TTY: - XMODEM needs all 8 bits)
+; <a: The byte
+conin_raw:
+	in a,(io_constat)
+	or a
+	jr z,conin_raw
+	in a,(io_console)
+	ret
+
+; ### Console Out, masked like conin
+; >c: The byte
+conout:
+	ld a,c
+conout_mask:
+	and $FF									; operand patched (console bits)
+	jr conout_a
+
+; ### Console Out, not masked (PUNCH on TTY:)
+; >c: The byte
+conout_raw:
+	ld a,c
+conout_a:
+	out (io_console),a
+	ret
+
+; ### List: discarded
+list:
+	ret
+
+; ### Punch: TTY: the console, UP1: the soft serial, else discarded
+; >c: The byte
+punch:
+	ld a,(pz_iobyte)
+	and iobyte_pun
+	jr z,conout_raw
+	cp iobyte_up1
+	ret nz
+	ld a,c
+	out (io_ser),a
+	ret
+
+; ### List Status: always ready
+; <a: $FF
+listst:
+	ld a,status_ready
+	ret
+
+; ### Reader: TTY: the console, UR1: the soft serial (^Z while it is off
+; ### in the setup), else end of file
+; <a: The byte (waits, 8 bit) or ^Z
+reader:
+	ld a,(pz_iobyte)
+	and iobyte_rdr
+	jr z,conin_raw
+	cp iobyte_ur1
+	jr nz,reader_eof
+	in a,(io_ser_on)						; off in the setup: nothing will come
+	or a
+	jr nz,reader_eof
+reader_wait:
+	in a,(io_ser_stat)
+	or a
+	jr z,reader_wait
+	in a,(io_ser)
+	ret
+reader_eof:
+	ld a,chr_eof
+	ret
+
+; *****************************************************************************
+; *** Disk I/O                                                              ***
+; *****************************************************************************
+
+; ### Home: track 0
+home:
+	ld bc,0
+	; falls through
+
+; ### Set Track
+; >bc: The track
+settrk:
+	ld (var_trk),bc
+	ret
+
+; ### Set Sector
+; >bc: The sector
+setsec:
+	ld (var_sec),bc
+	ret
+
+; ### Set DMA Address
+; >bc: The address
+setdma:
+	ld (var_dma),bc
+	ret
+
+; ### Sector Translation: none
+; >bc: The sector, <hl: the same
+sectran:
+	ld h,b
+	ld l,c
+	ret
+
+; ### Select Disk
+; The controller answers the select with the status: $00 = image present.
+; >c: The disk 0-3
+; <hl: Its DPH, or 0 if there is no such disk
+seldsk:
+	ld hl,0
+	ld a,c
+	cp disks
+	ret nc
+	out (io_disk_sel),a
+	in a,(io_disk_status)
+	or a
+	ret nz
+	ld a,c
+	ld (var_dsk),a
+	ld l,c									; HL = dpbase + 16 * C
+	ld h,0
+	add hl,hl
+	add hl,hl
+	add hl,hl
+	add hl,hl
+	ld de,dpbase
+	add hl,de
+	ret
+
+; ### Read the Sector into the DMA Buffer
+; <a: 0 ok, 1 error
+read:
+	call disk_setpos
+	in a,(io_disk)							; read into the scratchpad, A = status
+	or a
+	jr nz,disk_error
+	ld hl,(var_dma)
+	ld b,io_buf_size
+	ld c,io_buf
+read_copy:
+	in a,(c)
+	ld (hl),a
+	inc hl
+	inc c
+	djnz read_copy
+	xor a
+	ret
+
+; ### Write the DMA Buffer to the Sector
+; A directory sector goes onto the card at once, not after the 1 s idle.
+; >c: Write type (write_dir = directory)
+; <a: 0 ok, 1 error
+write:
+	push bc
+	call disk_setpos
+	ld hl,(var_dma)
+	ld b,io_buf_size
+	ld c,io_buf
+write_copy:
+	ld a,(hl)
+	out (c),a
+	inc hl
+	inc c
+	djnz write_copy
+	out (io_disk),a							; write the scratchpad
+	pop bc
+	in a,(io_disk_status)
+	or a
+	jr nz,disk_error
+	ld a,c
+	cp write_dir
+	jr nz,write_ok
+	out (io_disk_sync),a
+	in a,(io_disk_status)
+	or a
+	jr nz,disk_error
+write_ok:
+	xor a
+	ret
+
+; ### Disk Error: the result of READ and WRITE on a failure
+; <a: 1
+disk_error:
+	ld a,1
+	ret
+
+; ### Disk, Track and Sector to the Ports
+; Always both bytes: the controller latches the high bytes.
+disk_setpos:
+	ld a,(var_dsk)
+	out (io_disk_sel),a
+	ld a,(var_trk+1)
+	out (io_disk_trk_hi),a
+	ld a,(var_trk)
+	out (io_disk_trk_lo),a
+	ld a,(var_sec+1)
+	out (io_disk_sec_hi),a
+	ld a,(var_sec)
+	out (io_disk_sec_lo),a
+	ret
+
+; *****************************************************************************
+; *** Tables                                                                ***
+; *****************************************************************************
+
+; ### Disk Parameter Headers
+; XLT, 3 scratch words, DIRBF, DPB, CSV, ALV per disk
+dpbase:
+	defw 0,0,0,0,dirbf,dpb,0,alv0
+	defw 0,0,0,0,dirbf,dpb,0,alv1
+	defw 0,0,0,0,dirbf,dpb,0,alv2
+	defw 0,0,0,0,dirbf,dpb,0,alv3
+
+; ### Disk Parameter Block, one for all
+; 4 MB = 1024 tracks x 32 sectors, 4 KB blocks, 1024 directory entries
+dpb:
+	defw 32									; SPT: sectors per track
+	defb 5									; BSH: block shift (4 KB)
+	defb 31									; BLM: block mask
+	defb 1									; EXM: extent mask
+	defw 1023								; DSM: blocks - 1
+	defw 1023								; DRM: directory entries - 1
+	defb $FF								; AL0: blocks 0-7 hold the directory
+	defb $00								; AL1
+	defw 0									; CKS: no check (fixed medium)
+	defw 0									; OFF: no system tracks
+
+; === Data ====================================================================
+str_signon:
+	defb 13,10,"Z80M CP/M 2.2",13,10,0
+
+; === Variables and Buffers (behind the image: no controller flash) ===========
+bios_end:
+var_dsk:		equ bios_end				; selected disk (1 byte)
+var_trk:		equ var_dsk+1				; track (2 bytes)
+var_sec:		equ var_trk+2				; sector (2 bytes)
+var_dma:		equ var_sec+2				; DMA address (2 bytes)
+dirbf:			equ var_dma+2				; directory buffer (128 bytes)
+alv0:			equ dirbf+128				; allocation vectors, 128 bytes each
+alv1:			equ alv0+128				; ((DSM + 1) / 8)
+alv2:			equ alv1+128
+alv3:			equ alv2+128
+buffers_end:	equ alv3+128				; checked by the Makefile: <= $10000

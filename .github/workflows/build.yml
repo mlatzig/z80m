@@ -1,0 +1,99 @@
+# Z80M: every push to main and every pull request runs the host tests, checks that the committed Z80 headers match a
+# fresh build, and builds the release files (as a workflow artifact). A version tag v* attaches them to a draft
+# release; the author tests the files on the board and publishes the draft by hand.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # z88dk (z80asm, zcc), pinned: the image of 2026-12-27
+  Z88DK_IMAGE: z88dk/z88dk@sha256:9eb97e405251f49537060137ea3021f61597779000e49e66fa939f3d6515a638
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: AVR toolchain and host compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-avr avr-libc binutils-avr make g++
+
+      - name: Host tests
+        run: make -C test/host test
+
+      - name: Wiring diagrams up to date
+        run: |
+          cd tools/diagrams
+          python3 mkdiagrams.py --check ../../docs/images
+          python3 -m unittest -q test_mkdiagrams
+
+      - name: Z80 side (CP/M, monitor, XR/XS headers checked; LS, FM)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src/z80 "$Z88DK_IMAGE" sh -c 'command -v gcc && command -v make && make check'
+          ls -l z80/build/ls.com z80/build/fm.com
+
+      - name: Firmware
+        run: make -C firmware
+
+      - name: Release files
+        run: |
+          version="$(sed -n 's/.*Z80M v\([0-9.]*\) (c).*/\1/p' firmware/src/main.cpp)"
+          test -n "$version"
+          echo "version $version"
+          mkdir -p dist
+          cp firmware/build/z80m.hex "dist/z80m-v$version.hex"
+          cp z80/build/ls.com dist/LS.COM
+          cp z80/build/fm.com dist/FM.COM
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Keep the release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: z80m-dist
+          path: dist/
+          if-no-files-found: error
+
+  draft-release:
+    name: Draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the release files
+        uses: actions/download-artifact@v4
+        with:
+          name: z80m-dist
+          path: dist
+      - name: Attach them to the draft release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ ! -f "dist/z80m-$TAG.hex" ]; then
+            echo "dist/z80m-$TAG.hex is missing: does the tag match the banner version in firmware/src/main.cpp?"
+            exit 1
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --title "Z80M $TAG" \
+              --notes "Flash z80m-$TAG.hex with an ISP programmer (fuses: see README). LS.COM and FM.COM are CP/M programs: send them to the board with XR. See README.md."
+          fi

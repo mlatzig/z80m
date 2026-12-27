@@ -1,0 +1,261 @@
+; *****************************************************************************
+; *** XR - XMODEM Receive for Z80M CP/M 2.2                                 ***
+; ***                                                                       ***
+; *** XR <file> receives a file over the CP/M devices RDR: and PUN:         ***
+; *** (128-byte packets, 8-bit checksum). The IOBYTE picks the wire:        ***
+; *** TTY:/TTY:, the console - then nothing is printed while a transfer     ***
+; *** runs - or UR1:/UP1:, the soft serial on JP5 - then a dot per packet   ***
+; *** on the console. Timeouts by the controller's uptime ports. Assembler: ***
+; *** z88dk-z80asm.                                                         ***
+; ***                                                                       ***
+; *** Copyright 2017 Mats Engstrom, SmallRoomLabs. Licensed under the MIT   ***
+; *** license. Modified 2025 by Mario Latzig: BIOS READER/PUNCH. Modified   ***
+; *** 2026 for Z80M: NAK start, timeouts, retries, repeated blocks, EOT and ***
+; *** CAN twice, silent line, the channel by the IOBYTE, file deleted on    ***
+; *** any failure.                                                          ***
+; *****************************************************************************
+	org $0100
+
+; === Definitions =============================================================
+	include "xdefs.inc"
+
+; ### BDOS functions
+bdos_close:		equ 16						; close file (A = $FF error)
+bdos_delete:	equ 19						; delete file
+bdos_write:		equ 21						; write sequential (A = 0 ok)
+bdos_make:		equ 22						; make file (A = $FF error)
+bdos_setdma:	equ 26						; set DMA address
+
+; ### Packet after SOH
+pkt_ofs_blk:	equ 0						; block number
+pkt_ofs_cpl:	equ 1						; its complement
+pkt_ofs_data:	equ 2						; 128 data bytes, then the sum
+pkt_rest:		equ pkt_data+3				; bytes after SOH
+
+; ### Timing
+t_header:		equ 10						; s: next packet after an ACK or NAK
+t_start:		equ 3						; s between NAKs while the sender starts
+start_tries:	equ 20						; 20 x 3 s = 60 s
+
+; *****************************************************************************
+; *** XR (Main Program)                                                     ***
+; *****************************************************************************
+xr_main:
+	call x_start
+	jp nz,x_exit
+
+	ld de,dfcb								; a file of that name goes first
+	ld c,bdos_delete
+	call bdos
+	xor a
+	ld (dfcb_ex),a
+	ld (dfcb_cr),a
+	ld de,dfcb
+	ld c,bdos_make
+	call bdos
+	inc a
+	ld hl,msg_create
+	jp z,x_exit
+
+	ld hl,msg_go1							; the last output until the end
+	call print
+	call print_name
+	ld hl,msg_go2
+	call print
+
+	ld a,1									; first block is 1
+	ld (var_pkt_no),a
+	ld a,pkt_tries
+	ld (var_tries),a
+	xor a
+	ld (var_eot),a
+
+	ld b,start_tries						; NAK until the sender starts
+xr_first:
+	push bc
+	ld c,x_nak
+	call bios_punch
+	ld b,t_start
+	call rx_timed
+	pop bc
+	jr nc,xr_got
+	djnz xr_first
+	ld hl,msg_timeout
+	jp xr_fail
+
+xr_header:									; wait for the next packet
+	ld b,t_header
+	call rx_timed
+	jp c,xr_nak
+xr_got:
+	cp x_soh
+	jr z,xr_packet
+	cp x_eot
+	jp z,xr_eot
+	cp x_can
+	jp z,xr_can
+	cp x_stx
+	ld hl,msg_1k
+	jp z,xr_abort
+	jp xr_nak								; noise: an error like a bad packet
+
+xr_packet:									; block, ~block, data, checksum
+	xor a
+	ld (var_eot),a
+	ld hl,var_packet
+	ld b,pkt_rest
+xr_pkt_byte:
+	push bc
+	push hl
+	ld b,t_char
+	call rx_timed
+	pop hl
+	pop bc
+	jp c,xr_nak
+	ld (hl),a
+	inc hl
+	djnz xr_pkt_byte
+
+	ld a,(var_packet+pkt_ofs_cpl)			; ~block must match block
+	cpl
+	ld c,a
+	ld a,(var_packet+pkt_ofs_blk)
+	cp c
+	jp nz,xr_nak
+	ld hl,var_packet+pkt_ofs_data			; 8-bit sum of the data
+	ld b,pkt_data
+	xor a
+xr_sum:
+	add a,(hl)
+	inc hl
+	djnz xr_sum
+	cp (hl)
+	jp nz,xr_nak
+
+	ld a,(var_pkt_no)						; expected, repeated or lost?
+	ld c,a
+	ld a,(var_packet+pkt_ofs_blk)
+	cp c
+	jr z,xr_new
+	inc a
+	cp c
+	jr z,xr_ack								; our ACK got lost: again, not written
+	ld hl,msg_sync
+	jp xr_abort
+
+xr_new:
+	ld de,var_packet+pkt_ofs_data
+	ld c,bdos_setdma
+	call bdos
+	ld de,dfcb
+	ld c,bdos_write
+	call bdos
+	or a
+	ld hl,msg_full
+	jp nz,xr_abort
+	ld hl,var_pkt_no
+	inc (hl)
+	ld a,pkt_tries
+	ld (var_tries),a
+	call dot
+xr_ack:
+	ld c,x_ack
+	call bios_punch
+	jp xr_header
+
+xr_nak:										; bad or missing packet: ask again
+	call purge
+	ld hl,var_tries
+	dec (hl)
+	ld hl,msg_errors
+	jp z,xr_abort
+	ld c,x_nak
+	call bios_punch
+	jp xr_header
+
+xr_eot:										; the first EOT gets a NAK: noise
+	ld a,(var_eot)							; cannot end a file by one byte
+	or a
+	jr nz,xr_done
+	inc a
+	ld (var_eot),a
+	ld c,x_nak
+	call bios_punch
+	jp xr_header
+
+xr_done:									; second EOT: the file is complete
+	ld de,dfcb
+	ld c,bdos_close
+	call bdos
+	inc a
+	ld hl,msg_close
+	jr z,xr_abort
+	ld c,x_ack
+	call bios_punch
+	ld hl,msg_received
+	call print
+	call print_name
+	ld hl,msg_crlf
+	jp x_exit
+
+xr_can:										; CAN counts only twice in a row
+	call can_second
+	jp nz,xr_nak
+	ld hl,msg_cancel
+	jr xr_fail
+
+; ### Abort: tells the sender (CAN CAN), then fails
+; >hl: Message
+xr_abort:
+	push hl
+	call can_send
+	pop hl
+	; falls through
+
+; ### Fail: deletes the file, exits with the message
+; >hl: Message
+xr_fail:
+	push hl
+	ld de,dfcb
+	ld c,bdos_delete
+	call bdos
+	pop hl
+	jp x_exit
+
+; *****************************************************************************
+; *** Utilities                                                             ***
+; *****************************************************************************
+	include "xutil.inc"
+
+; === Data ====================================================================
+msg_go1:
+	defb "XR: receiving ",0
+msg_go2:
+	defb " - start the XMODEM upload now",chr_cr,chr_lf,0
+msg_received:
+	defb chr_cr,chr_lf,"Received ",0
+msg_usage:
+	defb "Usage: XR <file>",chr_cr,chr_lf,0
+msg_create:
+	defb "Cannot create the file",chr_cr,chr_lf,0
+msg_timeout:
+	defb chr_cr,chr_lf,"No sender - timeout",chr_cr,chr_lf,0
+msg_sync:
+	defb chr_cr,chr_lf,"Block out of sequence",chr_cr,chr_lf,0
+msg_full:
+	defb chr_cr,chr_lf,"Disk full",chr_cr,chr_lf,0
+msg_close:
+	defb chr_cr,chr_lf,"Cannot close the file",chr_cr,chr_lf,0
+msg_1k:
+	defb chr_cr,chr_lf,"XMODEM-1K not supported - use 128-byte packets",chr_cr,chr_lf,0
+
+; === Variables (behind the program: not in the .COM file) ====================
+xr_end:
+var_old_sp:		equ xr_end					; the CCP's stack pointer (2 bytes)
+var_t0:			equ var_old_sp+2			; rx_timed: start of the second (2 bytes)
+var_soft:		equ var_t0+2				; 0 = console, else the soft serial
+var_pkt_no:		equ var_soft+1				; expected block number
+var_tries:		equ var_pkt_no+1			; NAKs left for this packet
+var_eot:		equ var_tries+1				; 1 = one EOT seen (NAKed)
+var_packet:		equ var_eot+1				; packet after SOH (pkt_rest bytes)
+stack_top:		equ var_packet+pkt_rest+stack_size

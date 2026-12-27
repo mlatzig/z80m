@@ -1,0 +1,3956 @@
+; *****************************************************************************
+; *** CP/M 2.2 CCP and BDOS (Digital Research), Z80M build                  ***
+; ***                                                                       ***
+; *** The Calkins reconstruction (1981), assembler directives converted     ***
+; *** from TASM to z88dk-z80asm. The fake BIOS jump table at the end became ***
+; *** EQUs: bios.z80 supplies the real one at $FA00.                        ***
+; ***                                                                       ***
+; *** 2026-12-26: CCP extensions (list: docs/cpm-changes.md)                ***
+; ***  - prompt A> / A5> (user number when not 0, upper case drive)         ***
+; ***  - DU: prefix on commands and names (B3:STAT, A15:)                   ***
+; ***  - DIR in columns, names per line patched by the controller (DIRWID)  ***
+; ***  - no VERIFY halt, DEL erases like BS in BDOS function 10             ***
+; ***  - $$$.SUB stays on A: as DRI had it; SUBMIT.COM is patched to write  ***
+; ***    it there (byte $04BB of the file 00 -> 01), not the current drive  ***
+; *** The CCP starts at $E300 instead of $E400 (one page more room); the    ***
+; *** BDOS entry stays at $EC06. Image $E300-$F9FF, 5888 bytes.             ***
+; ***                                                                       ***
+; *** 2026-12-27: properties in the controller, set in its setup            ***
+; *** (docs/cpm-changes.md), reached through port $1A                       ***
+; ***  - %NAME in a command line expanded before it runs (CMMND2)           ***
+; ***  - a program not found where we stand is searched along the reserved  ***
+; ***    property PATH (PATHSRCH), unless a DU: prefix was typed            ***
+; ***                                                                       ***
+; *** 2026-12-27: fix of the DU: parser - a letter and                      ***
+; *** digits not followed by a colon are a file name (H20.TMP), CONVRTO;    ***
+; *** the CCP stack 32 bytes instead of 16 (CCPSTACK)                       ***
+; *****************************************************************************
+;**************************************************************
+;*
+;*             C P / M   version   2 . 2
+;*
+;*   Reconstructed from memory image on February 27, 1981
+;*
+;*                by Clark A. Calkins
+;*
+;**************************************************************
+;
+;
+IOBYTE    equ    3                           ; I/O definition byte.
+TDRIVE    equ    4                           ; Current drive name and user number.
+ENTRY    equ    5                            ; Entry point for the cp/m bdos.
+TFCB    equ    5CH                           ; Default file control block.
+TBUFF    equ    80H                          ; I/O buffer and command line storage.
+TBASE    equ    100H                         ; Transiant program storage area (TPA).
+;
+;   Set control character equates.
+;
+CNTRLC    equ    3                           ; Control-c
+CNTRLE    equ    05H                         ; Control-e
+BS    equ    08H                             ; Backspace
+TAB    equ    09H                            ; Tab
+LF    equ    0AH                             ; Line Feed
+FF    equ    0CH                             ; Form Feed
+CR    equ    0DH                             ; Carriage return
+CNTRLP    equ    10H                         ; Control-p
+CNTRLR    equ    12H                         ; Control-r
+CNTRLS    equ    13H                         ; Control-s
+CNTRLU    equ    15H                         ; Control-u
+CNTRLX    equ    18H                         ; Control-x
+CNTRLZ    equ    1AH                         ; Control-z (end-of-file mark)
+DEL    equ    7FH                            ; Delete
+;
+;   Set origin for CP/M. Z80M: the CCP grows one page down ($E400 ->
+; $E300) for the DU: prefix; the BDOS entry stays at $EC06 (padding in
+; front of PATTRN2). Only the `Bad load' ceiling (CBASE) drops: the
+; largest .COM is 57728 bytes (451 records) instead of 57984.
+;
+CCPBASE    equ    $E300                      ; Z80M: load address (bios.z80 ccp, bus.h)
+PROPS    equ    1AH                          ; Z80M: property port (ioreq.h IOREQ_PORT_PROPS)
+PROPSPATH equ    80H                         ; Z80M: OUT PROPS,PROPSPATH+n = PATH entry n
+SCRATCH    equ    80H                        ; Z80M: scratchpad ports $80-$FF (128 bytes)
+    org    CCPBASE
+
+CBASE:    JP    COMMAND                       ; Execute command processor (ccp).
+    JP    CLEARBUF                            ; Entry to empty input buffer before starting ccp.
+
+;
+;   Standard cp/m ccp input buffer. Format is (max length),
+; (actual length), (char #1), (char #2), (char #3), etc.
+;
+INBUFF:    defb    127                         ; Length of input buffer.
+    defb    0                                  ; Current length of contents.
+    defb    "Copyright"
+    defb    " 1979 (c) by Digital Research      "
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+INPOINT:defw    INBUFF+2                       ; Input line pointer
+NAMEPNT:defw    0                              ; Input line pointer used for error message. Points to start of name in error.
+;
+;   Routine to print (A) on the console. All registers used.
+;
+PRINT:    LD    E,A                           ; Setup bdos call.
+    LD    C,2
+    JP    ENTRY
+;
+;   Routine to print (A) on the console and to save (BC).
+;
+PRINTB:    PUSH    BC
+    CALL    PRINT
+    POP    BC
+    RET    
+;
+;   Routine to send a carriage return, line feed combination
+; to the console.
+;
+CRLF:    LD    A,CR
+    CALL    PRINTB
+    LD    A,LF
+    JP    PRINTB
+;
+;   Routine to send one space to the console and save (BC).
+;
+SPACE:    LD    A,' '
+    JP    PRINTB
+;
+;   Routine to print character string pointed to be (BC) on the
+; console. It must terminate with a null byte.
+;
+PLINE:    PUSH    BC
+    CALL    CRLF
+    POP    HL
+PLINE2:    LD    A,(HL)
+    OR    A
+    RET    Z
+    INC    HL
+    PUSH    HL
+    CALL    PRINT
+    POP    HL
+    JP    PLINE2
+;
+;   Routine to reset the disk system.
+;
+RESDSK:    LD    C,13
+    JP    ENTRY
+;
+;   Routine to select disk (A).
+;
+DSKSEL:    LD    E,A
+    LD    C,14
+    JP    ENTRY
+;
+;   Routine to call bdos and save the return code. The zero
+; flag is set on a return of 0ffh.
+;
+ENTRY1:    CALL    ENTRY
+    LD    (RTNCODE),A                         ; Save return code.
+    INC    A                                  ; Set zero if 0ffh returned.
+    RET    
+;
+;   Routine to open a file. (DE) must point to the FCB.
+;
+OPEN:    LD    C,15
+    JP    ENTRY1
+;
+;   Routine to open file at (FCB).
+;
+OPENFCB:XOR    A                              ; Clear the record number byte at fcb+32
+    LD    (FCB+32),A
+    LD    DE,FCB
+    JP    OPEN
+;
+;   Routine to close a file. (DE) points to FCB.
+;
+CLOSE:    LD    C,16
+    JP    ENTRY1
+;
+;   Routine to search for the first file with ambigueous name
+; (DE).
+;
+SRCHFST:LD    C,17
+    JP    ENTRY1
+;
+;   Search for the next ambigeous file name.
+;
+SRCHNXT:LD    C,18
+    JP    ENTRY1
+;
+;   Search for file at (FCB).
+;
+SRCHFCB:LD    DE,FCB
+    JP    SRCHFST
+;
+;   Routine to delete a file pointed to by (DE).
+;
+DELETE:    LD    C,19
+    JP    ENTRY
+;
+;   Routine to call the bdos and set the zero flag if a zero
+; status is returned.
+;
+ENTRY2:    CALL    ENTRY
+    OR    A                                   ; Set zero flag if appropriate.
+    RET    
+;
+;   Routine to read the next record from a sequential file.
+; (DE) points to the FCB.
+;
+RDREC:    LD    C,20
+    JP    ENTRY2
+;
+;   Routine to read file at (FCB).
+;
+READFCB:LD    DE,FCB
+    JP    RDREC
+;
+;   Routine to write the next record of a sequential file.
+; (DE) points to the FCB.
+;
+WRTREC:    LD    C,21
+    JP    ENTRY2
+;
+;   Routine to create the file pointed to by (DE).
+;
+CREATE:    LD    C,22
+    JP    ENTRY1
+;
+;   Routine to rename the file pointed to by (DE). Note that
+; the new name starts at (DE+16).
+;
+RENAM:    LD    C,23
+    JP    ENTRY
+;
+;   Get the current user code.
+;
+GETUSR:    LD    E,0FFH
+;
+;   Routne to get or set the current user code.
+; If (E) is FF then this is a GET, else it is a SET.
+;
+GETSETUC: LD    C,32
+    JP    ENTRY
+;
+;   Routine to set the current drive byte at (TDRIVE).
+;
+;   Z80M: while a DU: prefix is armed the caller's area goes into
+; (TDRIVE), so a warm boot during the command (^C at ERA's question)
+; does not keep the prefix's area for good.
+;
+SETCDRV:LD    A,(CUSER)                       ; Prefix armed: the caller's area.
+    CP    16
+    CALL    NC,GETUSR                         ; Else get user number
+    ADD    A,A                                ; And shift into the upper 4 bits.
+    ADD    A,A
+    ADD    A,A
+    ADD    A,A
+    LD    HL,CDRIVE                           ; Now add in the current drive number.
+    OR    (HL)
+    LD    (TDRIVE),A                          ; And save.
+    RET    
+;
+;   Move currently active drive down to (TDRIVE).
+;
+MOVECD:    LD    A,(CDRIVE)
+    LD    (TDRIVE),A
+    RET    
+;
+;   Routine to convert (A) into upper case ascii. Only letters
+; are affected.
+;
+UPPER:    CP    'a'                           ; Check for letters in the range of 'a' to 'z'.
+    RET    C
+    CP    '{'
+    RET    NC
+    AND    5FH                                ; Convert it if found.
+    RET    
+;
+;   Routine to get a line of input. We must check to see if the
+; user is in (BATCH) mode. If so, then read the input from file
+; ($$$.SUB). At the end, reset to console input.
+;
+GETINP:    LD    A,(BATCH)                    ; If =0, then use console input.
+    OR    A
+    JP    Z,GETINP1
+;
+;   Use the submit file ($$$.sub) which is prepared by a
+; SUBMIT run. It must be on drive (A) and it will be deleted
+; if and error occures (like eof).
+;
+    LD    A,(CDRIVE)                          ; Select drive 0 if need be.
+    OR    A
+    LD    A,0                                 ; Always use drive A for submit.
+    CALL    NZ,DSKSEL                         ; Select it if required.
+    LD    DE,BATCHFCB
+    CALL    OPEN                              ; Look for it.
+    JP    Z,GETINP1                           ; If not there, use normal input.
+    LD    A,(BATCHFCB+15)                     ; Get last record number+1.
+    DEC    A
+    LD    (BATCHFCB+32),A
+    LD    DE,BATCHFCB
+    CALL    RDREC                             ; Read last record.
+    JP    NZ,GETINP1                          ; Quit on end of file.
+;
+;   Move this record into input buffer.
+;
+    LD    DE,INBUFF+1
+    LD    HL,TBUFF                            ; Data was read into buffer here.
+    LD    B,128                               ; All 128 characters may be used.
+    CALL    HL2DE                             ; (HL) to (DE), (B) bytes.
+    LD    HL,BATCHFCB+14
+    LD    (HL),0                              ; Zero out the 's2' byte.
+    INC    HL                                 ; And decrement the record count.
+    DEC    (HL)
+    LD    DE,BATCHFCB                         ; Close the batch file now.
+    CALL    CLOSE
+    JP    Z,GETINP1                           ; Quit on an error.
+    LD    A,(CDRIVE)                          ; Re-select previous drive if need be.
+    OR    A
+    CALL    NZ,DSKSEL                         ; Don't do needless selects.
+;
+;   Print line just read on console.
+;
+    LD    HL,INBUFF+2
+    CALL    PLINE2
+    CALL    CHKCON                            ; Check console, quit on a key.
+    JP    Z,GETINP2                           ; Jump if no key is pressed.
+;
+;   Terminate the submit job on any keyboard input. Delete this
+; file such that it is not re-started and jump to normal keyboard
+; input section.
+;
+    CALL    DELBATCH                          ; Delete the batch file.
+    JP    CMMND1                              ; And restart command input.
+;
+;   Get here for normal keyboard input. Delete the submit file
+; incase there was one.
+;
+GETINP1:CALL    DELBATCH                      ; Delete file ($$$.sub).
+    CALL    SETCDRV                           ; Reset active disk.
+    LD    C,10                                ; Get line from console device.
+    LD    DE,INBUFF
+    CALL    ENTRY
+    CALL    MOVECD                            ; Reset current drive (again).
+;
+;   Convert input line to upper case.
+;
+GETINP2:LD    HL,INBUFF+1
+    LD    B,(HL)                              ; (B)=character counter.
+GETINP3:INC    HL
+    LD    A,B                                 ; End of the line?
+    OR    A
+    JP    Z,GETINP4
+    LD    A,(HL)                              ; Convert to upper case.
+    CALL    UPPER
+    LD    (HL),A
+    DEC    B                                  ; Adjust character count.
+    JP    GETINP3
+GETINP4:LD    (HL),A                          ; Add trailing null.
+    LD    HL,INBUFF+2
+    LD    (INPOINT),HL                        ; Reset input line pointer.
+    RET    
+;
+;   Routine to check the console for a key pressed. The zero
+; flag is set is none, else the character is returned in (A).
+;
+CHKCON:    LD    C,11                         ; Check console.
+    CALL    ENTRY
+    OR    A
+    RET    Z                                  ; Return if nothing.
+    LD    C,1                                 ; Else get character.
+    CALL    ENTRY
+    OR    A                                   ; Clear zero flag and return.
+    RET    
+;
+;   Routine to get the currently active drive number.
+;
+GETDSK:    LD    C,25
+    JP    ENTRY
+;
+;   Set the stabdard dma address.
+;
+STDDMA:    LD    DE,TBUFF
+;
+;   Routine to set the dma address to (DE).
+;
+DMASET:    LD    C,26
+    JP    ENTRY
+;
+;  Delete the batch file created by SUBMIT.
+;
+DELBATCH: LD    HL,BATCH                      ; Is batch active?
+    LD    A,(HL)
+    OR    A
+    RET    Z
+    LD    (HL),0                              ; Yes, de-activate it.
+    XOR    A
+    CALL    DSKSEL                            ; Select drive 0 for sure.
+    LD    DE,BATCHFCB                         ; And delete this file.
+    CALL    DELETE
+    LD    A,(CDRIVE)                          ; Reset current drive.
+    JP    DSKSEL
+;
+;   Print back file name with a '?' to indicate a syntax error.
+;
+SYNERR:    CALL    RESETUSR                   ; Z80M: the command is dropped, so is its
+                                              ; DU: area (DELBATCH below needs user 0).
+    CALL    CRLF                              ; End current line.
+    LD    HL,(NAMEPNT)                        ; This points to name in error.
+SYNERR1:LD    A,(HL)                          ; Print it until a space or null is found.
+    CP    ' '
+    JP    Z,SYNERR2
+    OR    A
+    JP    Z,SYNERR2
+    PUSH    HL
+    CALL    PRINT
+    POP    HL
+    INC    HL
+    JP    SYNERR1
+SYNERR2:LD    A,'?'                           ; Add trailing '?'.
+    CALL    PRINT
+    CALL    CRLF
+    CALL    DELBATCH                          ; Delete any batch file.
+    JP    CMMND1                              ; And restart from console input.
+;
+;   Check character at (DE) for legal command input. Note that the
+; zero flag is set if the character is a delimiter.
+;
+CHECK:    LD    A,(DE)
+    OR    A
+    RET    Z
+    CP    ' '                                 ; Control characters are not legal here.
+    JP    C,SYNERR
+    RET    Z                                  ; Check for valid delimiter.
+    CP    '='
+    RET    Z
+    CP    '_'
+    RET    Z
+    CP    '.'
+    RET    Z
+    CP    ':'
+    RET    Z
+    CP 3BH                                    ; Semikolon
+    RET    Z
+    CP    '<'
+    RET    Z
+    CP    '>'
+    RET    Z
+    RET    
+;
+;   Get the next non-blank character from (DE).
+;
+NONBLANK: LD    A,(DE)
+    OR    A                                   ; String ends with a null.
+    RET    Z
+    CP    ' '
+    RET    NZ
+    INC    DE
+    JP    NONBLANK
+;
+;   Add (HL)=(HL)+(A)
+;
+ADDHL:    ADD    A,L
+    LD    L,A
+    RET    NC                                 ; Take care of any carry.
+    INC    H
+    RET    
+;
+;   Convert the first name in (FCB).
+;
+CONVFST:LD    A,0
+;
+;   Format a file name (convert * to '?', etc.). On return,
+; (A)=0 is an unambigeous name was specified. Enter with (A) equal to
+; the position within the fcb for the name (either 0 or 16).
+;
+CONVERT:LD    HL,FCB
+    CALL    ADDHL
+    PUSH    HL
+    PUSH    HL
+    XOR    A
+    LD    (CHGDRV),A                          ; Initialize drive change flag.
+    LD    HL,(INPOINT)                        ; Set (HL) as pointer into input line.
+    EX    DE,HL
+    CALL    NONBLANK                          ; Get next non-blank character.
+    EX    DE,HL
+    LD    (NAMEPNT),HL                        ; Save pointer here for any error message.
+    EX    DE,HL
+    POP    HL
+    LD    A,(DE)                              ; Get first character.
+    OR    A
+    JP    Z,CONVRT1
+    SBC    A,'A'-1                            ; Might be a drive name, convert to binary.
+    LD    B,A                                 ; And save.
+;
+; Z80M: digits between the drive letter and the colon are a
+; user number, A15:NAME. It holds until the command ends (RESETUSR in
+; CMMND1, RESETDR and before a program runs); a bare 'B3:' moves for good
+; (UNKNOWN disarms CUSER). The pointer is pushed: with digits the way back
+; is longer than one character.
+;
+    PUSH    DE                                ; Start of the name, for the way back.
+    LD    C,0FFH                              ; No user digit seen yet.
+CONVRTU:INC    DE
+    LD    A,(DE)
+    CP    ':'
+    JR    Z,CONVRTX                           ; letter [digits] ':' - a drive.
+    SUB    '0'
+    CP    10
+    JR    NC,CONVRTY                          ; Neither digit nor colon: no drive name.
+    PUSH    AF                                ; Keep the digit.
+    LD    A,B                                 ; Digits count only behind A-P ('12:30'
+    DEC    A                                  ; is no drive, as in DRI).
+    CP    16
+    JR    NC,CONVRTZ
+    LD    A,C
+    INC    A                                  ; $FF becomes 0 on the first digit.
+    JR    Z,CONVRTW
+    DEC    A                                  ; Otherwise (A)=(C)*10.
+    CP    2                                   ; 20 and more: no user area, and the
+    JR    NC,CONVRTO                          ; sum must not wrap (A256:).
+    RLCA
+    RLCA
+    RLCA                                      ; (A)=(C)*8
+    ADD    A,C                                ; .......*9
+    ADD    A,C                                ; .......*10
+CONVRTW:LD    C,A
+    POP    AF                                 ; Digit back, and add it.
+    ADD    A,C
+    LD    C,A
+    JR    CONVRTU
+CONVRTX:POP    AF                             ; Drop the saved start: this is a drive.
+    LD    A,C
+    INC    A
+    JR    Z,CONVRT2                           ; No digits: plain 'A:'.
+    LD    A,C
+    CP    16                                  ; Sixteen user areas, no more.
+    JP    NC,SYNERR
+    PUSH    HL                                ; GETSETUC is a bdos call and keeps nothing.
+    PUSH    DE
+    PUSH    BC                                ; (C) is the wanted user number.
+    LD    A,(CUSER)                           ; Save the caller's area once only: a
+    CP    16                                  ; second name on the line must not
+    JR    C,CONVRTS                           ; overwrite what the first one saved.
+    CALL    GETUSR
+    LD    (CUSER),A
+CONVRTS:POP    BC                             ; Wanted number back, (B) the drive
+    PUSH    BC                                ; has to survive the call too.
+    LD    E,C
+    CALL    GETSETUC
+    POP    BC
+    POP    DE
+    POP    HL
+    JP    CONVRT2
+;
+; Z80M: too many digits for a user area. Only a colon behind
+; them makes it an error (A20:, A256:); else it is a file name that
+; starts with a letter and digits (H20.TMP, A100.COM), as in DRI.
+;
+CONVRTO:POP    AF                             ; Drop the digit.
+CONVRTV:INC    DE                             ; Skip the remaining digits.
+    LD    A,(DE)
+    CP    ':'
+    JP    Z,SYNERR                            ; A20: - a user area out of range.
+    SUB    '0'
+    CP    10
+    JR    C,CONVRTV
+    JR    CONVRTY                             ; A file name, not a drive.
+CONVRTZ:POP    AF                             ; Drop the digit.
+CONVRTY:POP    DE                             ; Not a drive name: pointer back to the start.
+CONVRT1:LD    A,(CDRIVE)
+    LD    (HL),A
+    JP    CONVRT3
+CONVRT2:LD    A,B
+    LD    (CHGDRV),A                          ; Set change in drives flag.
+    LD    (HL),B
+    INC    DE
+;
+;   Convert the basic file name.
+;
+CONVRT3:LD    B,08H
+CONVRT4:CALL    CHECK
+    JP    Z,CONVRT8
+    INC    HL
+    CP    '*'                                 ; Note that an '*' will fill the remaining
+    JP    NZ,CONVRT5                          ; Field with '?'.
+    LD    (HL),'?'
+    JP    CONVRT6
+CONVRT5:LD    (HL),A
+    INC    DE
+CONVRT6:DEC    B
+    JP    NZ,CONVRT4
+CONVRT7:CALL    CHECK                         ; Get next delimiter.
+    JP    Z,GETEXT
+    INC    DE
+    JP    CONVRT7
+CONVRT8:INC    HL                             ; Blank fill the file name.
+    LD    (HL),' '
+    DEC    B
+    JP    NZ,CONVRT8
+;
+;   Get the extension and convert it.
+;
+GETEXT:    LD    B,03H
+    CP    '.'
+    JP    NZ,GETEXT5
+    INC    DE
+GETEXT1:CALL    CHECK
+    JP    Z,GETEXT5
+    INC    HL
+    CP    '*'
+    JP    NZ,GETEXT2
+    LD    (HL),'?'
+    JP    GETEXT3
+GETEXT2:LD    (HL),A
+    INC    DE
+GETEXT3:DEC    B
+    JP    NZ,GETEXT1
+GETEXT4:CALL    CHECK
+    JP    Z,GETEXT6
+    INC    DE
+    JP    GETEXT4
+GETEXT5:INC    HL
+    LD    (HL),' '
+    DEC    B
+    JP    NZ,GETEXT5
+GETEXT6:LD    B,3
+GETEXT7:INC    HL
+    LD    (HL),0
+    DEC    B
+    JP    NZ,GETEXT7
+    EX    DE,HL
+    LD    (INPOINT),HL                        ; Save input line pointer.
+    POP    HL
+;
+;   Check to see if this is an ambigeous file name specification.
+; Set the (A) register to non zero if it is.
+;
+    LD    BC,11                               ; Set name length.
+GETEXT8:INC    HL
+    LD    A,(HL)
+    CP    '?'                                 ; Any question marks?
+    JP    NZ,GETEXT9
+    INC    B                                  ; Count them.
+GETEXT9:DEC    C
+    JP    NZ,GETEXT8
+    LD    A,B
+    OR    A
+    RET    
+;
+;   CP/M command table. Note commands can be either 3 or 4 characters long.
+;
+NUMCMDS equ    6                             ; Number of commands
+CMDTBL:    defb    "DIR "
+    defb    "ERA "
+    defb    "TYPE"
+    defb    "SAVE"
+    defb    "REN "
+    defb    "USER"
+;
+;   The following six bytes must agree with those at (PATTRN2)
+; or cp/m will HALT. Why?
+;
+PATTRN1:defb    0,22,0,0,0,0                   ; (* serial number bytes *).
+;
+;   Search the command table for a match with what has just
+; been entered. If a match is found, then we jump to the
+; proper section. Else jump to (UNKNOWN).
+; On return, the (C) register is set to the command number
+; that matched (or NUMCMDS+1 if no match).
+;
+SEARCH:    LD    HL,CMDTBL
+    LD    C,0
+SEARCH1:LD    A,C
+    CP    NUMCMDS                             ; This commands exists.
+    RET    NC
+    LD    DE,FCB+1                            ; Check this one.
+    LD    B,4                                 ; Max command length.
+SEARCH2:LD    A,(DE)
+    CP    (HL)
+    JP    NZ,SEARCH3                          ; Not a match.
+    INC    DE
+    INC    HL
+    DEC    B
+    JP    NZ,SEARCH2
+    LD    A,(DE)                              ; Allow a 3 character command to match.
+    CP    ' '
+    JP    NZ,SEARCH4
+    LD    A,C                                 ; Set return register for this command.
+    RET    
+SEARCH3:INC    HL
+    DEC    B
+    JP    NZ,SEARCH3
+SEARCH4:INC    C
+    JP    SEARCH1
+;
+;   Set the input buffer to empty and then start the command
+; processor (ccp).
+;
+CLEARBUF: XOR    A
+    LD    (INBUFF+1),A                        ; Second byte is actual length.
+;
+;**************************************************************
+;*
+;*
+;* C C P  -   C o n s o l e   C o m m a n d   P r o c e s s o r
+;*
+;**************************************************************
+;*
+COMMAND:LD    SP,CCPSTACK                     ; Setup stack area.
+    PUSH    BC                                ; Note that (C) should be equal to:
+    LD    A,C                                 ; (uuuudddd) where 'uuuu' is the user number
+    RRA                                       ; And 'dddd' is the drive number.
+    RRA    
+    RRA    
+    RRA    
+    AND    0FH                                ; Isolate the user number.
+    LD    E,A
+    CALL    GETSETUC                          ; And set it.
+    CALL    RESDSK                            ; Reset the disk system.
+    LD    (BATCH),A                           ; Clear batch mode flag.
+    POP    BC
+    LD    A,C
+    AND    0FH                                ; Isolate the drive number.
+    LD    (CDRIVE),A                          ; And save.
+    CALL    DSKSEL                            ; ...and select.
+    LD    A,(INBUFF+1)
+    OR    A                                   ; Anything in input buffer already?
+    JP    NZ,CMMND2                           ; Yes, we just process it.
+;
+;   Entry point to get a command line from the console.
+;
+CMMND1:    LD    SP,CCPSTACK                  ; Set stack straight.
+    CALL    RESETUSR                          ; Z80M: give a DU: prefix's area back
+                                              ; (every command path returns here).
+    CALL    CRLF                              ; Start a new line on the screen.
+    CALL    GETDSK                            ; Get current drive.
+    ADD    A,'A'                              ; Z80M: upper case (Calkins: 'a').
+    CALL    PRINT                             ; Print current drive.
+;
+; Z80M: the user number when it is not zero, A5> / B12>. A DU:
+; prefix can move the area for good, so the prompt has to say where we are.
+; 10-15: the tens digit is always 1. PRINT does not keep A.
+;
+    CALL    GETUSR                            ; Get user number (0-15).
+    OR    A
+    JR    Z,CMMND1U                           ; User 0: no number.
+    CP    10
+    JR    C,CMMND1T                           ; A single digit needs no tens.
+    PUSH    AF
+    LD    A,'1'
+    CALL    PRINT
+    POP    AF
+    SUB    10
+CMMND1T:ADD    A,'0'
+    CALL    PRINT                             ; Print the user number.
+CMMND1U:LD    A,'>'
+    CALL    PRINT                             ; And add prompt.
+    CALL    GETINP                            ; Get line from user.
+;
+;   Process command line here.
+;
+; Z80M: %NAME is expanded first. Every line passes here: typed, from
+; $$$.SUB and the cold start command; the 'y' of ERA *.* does not (GETINP
+; only). A line without '%' never reaches the port. The line is the
+; scratchpad's 128 bytes (INBUFF+2, NUL terminated); the controller expands
+; it in place and answers $00, or refuses a result over 127 characters -
+; and so does a controller without $1A ($FF): nothing runs.
+;
+CMMND2:    LD    HL,INBUFF+2
+CMMNDP:    LD    A,(HL)                       ; Look for a '%'.
+    OR    A
+    JR    Z,CMMNDX                            ; None: nothing to do.
+    INC    HL
+    CP    '%'
+    JR    NZ,CMMNDP
+    LD    HL,INBUFF+2
+    LD    BC,128*256+SCRATCH                  ; (B)=128 bytes, (C)=port $80.
+CMMNDO:    LD    A,(HL)                       ; The line out into the scratchpad.
+    OUT    (C),A
+    INC    HL
+    INC    C
+    DJNZ    CMMNDO
+    XOR    A
+    OUT    (PROPS),A                          ; Expand.
+    IN    A,(PROPS)
+    OR    A
+    JR    NZ,CMMNDL
+    LD    HL,INBUFF+2
+    LD    BC,128*256+SCRATCH
+CMMNDI:    IN    A,(C)                        ; The expanded line back.
+    LD    (HL),A
+    INC    HL
+    INC    C
+    DJNZ    CMMNDI
+    JR    CMMNDX
+CMMNDL:    LD    BC,TOOLONG                   ; Run nothing: a line cut short could
+    CALL    PLINE                             ; still be a legal command.
+    JP    CMMND1
+TOOLONG:    defb    "Too long",0
+CMMNDX:    LD    DE,TBUFF
+    CALL    DMASET                            ; Set standard dma address.
+    CALL    GETDSK
+    LD    (CDRIVE),A                          ; Set current drive.
+    CALL    CONVFST                           ; Convert name typed in.
+    CALL    NZ,SYNERR                         ; Wild cards are not allowed.
+    LD    A,(CHGDRV)                          ; If a change in drives was indicated,
+    OR    A                                   ; Then treat this as an unknown command
+    JP    NZ,UNKNOWN                          ; Which gets executed.
+    CALL    SEARCH                            ; Else search command table for a match.
+;
+;   Note that an unknown command returns
+; with (A) pointing to the last address
+; in our table which is (UNKNOWN).
+;
+    LD    HL,CMDADR                           ; Now, look thru our address table for command (A).
+    LD    E,A                                 ; Set (DE) to command number.
+    LD    D,0
+    ADD    HL,DE
+    ADD    HL,DE                              ; (HL)=(CMDADR)+2*(command number).
+    LD    A,(HL)                              ; Now pick out this address.
+    INC    HL
+    LD    H,(HL)
+    LD    L,A
+    JP    (HL)                                ; Now execute it.
+;
+;   CP/M command address table.
+;
+CMDADR:    defw    DIRECT,ERASE,TYPE,SAVE
+    defw    RENAME,USER,UNKNOWN
+;
+;   Halt the system. Reason for this is unknown at present.
+;
+HALT:    LD    HL,76F3H                       ; 'DI HLT' instructions.
+    LD    (CBASE),HL
+    LD    HL,CBASE
+    JP    (HL)
+;
+;   Read error while TYPEing a file.
+;
+RDERROR:LD    BC,RDERR
+    JP    PLINE
+RDERR:    defb    "Read error",0
+;
+;   Required file was not located.
+;
+NONE:    LD    BC,NOFILE
+    JP    PLINE
+NOFILE:    defb    "No file",0
+;
+;   Decode a command of the form 'A>filename number{ filename}.
+; Note that a drive specifier is not allowed on the first file
+; name. On return, the number is in register (A). Any error
+; causes 'filename?' to be printed and the command is aborted.
+;
+DECODE:    CALL    CONVFST                    ; Convert filename.
+    LD    A,(CHGDRV)                          ; Do not allow a drive to be specified.
+    OR    A
+    JP    NZ,SYNERR
+    LD    HL,FCB+1                            ; Convert number now.
+    LD    BC,11                               ; (B)=sum register, (C)=max digit count.
+DECODE1:LD    A,(HL)
+    CP    ' '                                 ; A space terminates the numeral.
+    JP    Z,DECODE3
+    INC    HL
+    SUB    '0'                                ; Make binary from ascii.
+    CP    10                                  ; Legal digit?
+    JP    NC,SYNERR
+    LD    D,A                                 ; Yes, save it in (D).
+    LD    A,B                                 ; Compute (B)=(B)*10 and check for overflow.
+    AND    0E0H
+    JP    NZ,SYNERR
+    LD    A,B
+    RLCA    
+    RLCA    
+    RLCA                                      ; (A)=(B)*8
+    ADD    A,B                                ; .......*9
+    JP    C,SYNERR
+    ADD    A,B                                ; .......*10
+    JP    C,SYNERR
+    ADD    A,D                                ; Add in new digit now.
+DECODE2:JP    C,SYNERR
+    LD    B,A                                 ; And save result.
+    DEC    C                                  ; Only look at 11 digits.
+    JP    NZ,DECODE1
+    RET    
+DECODE3:LD    A,(HL)                          ; Spaces must follow (why?).
+    CP    ' '
+    JP    NZ,SYNERR
+    INC    HL
+DECODE4:DEC    C
+    JP    NZ,DECODE3
+    LD    A,B                                 ; Set (A)=the numeric value entered.
+    RET    
+;
+;   Move 3 bytes from (HL) to (DE). Note that there is only
+; one reference to this at (A2D5h).
+;
+MOVE3:    LD    B,3
+;
+;   Move (B) bytes from (HL) to (DE).
+;
+HL2DE:    LD    A,(HL)
+    LD    (DE),A
+    INC    HL
+    INC    DE
+    DEC    B
+    JP    NZ,HL2DE
+    RET    
+;
+;   Compute (HL)=(TBUFF)+(A)+(C) and get the byte that's here.
+;
+EXTRACT:LD    HL,TBUFF
+    ADD    A,C
+    CALL    ADDHL
+    LD    A,(HL)
+    RET    
+;
+;  Check drive specified. If it means a change, then the new
+; drive will be selected. In any case, the drive byte of the
+; fcb will be set to null (means use current drive).
+;
+DSELECT:XOR    A                              ; Null out first byte of fcb.
+    LD    (FCB),A
+    LD    A,(CHGDRV)                          ; A drive change indicated?
+    OR    A
+    RET    Z
+    DEC    A                                  ; Yes, is it the same as the current drive?
+    LD    HL,CDRIVE
+    CP    (HL)
+    RET    Z
+    JP    DSKSEL                              ; No. Select it then.
+;
+;   Z80M: give the area of a DU: prefix back. Disarmed before
+; the call, so a second call does nothing.
+;
+RESETUSR:LD    A,(CUSER)
+    CP    16
+    RET    NC                                 ; No prefix on this command ($FF).
+    LD    E,A
+    LD    A,0FFH
+    LD    (CUSER),A
+    JP    GETSETUC
+;
+;   Check the drive selection and reset it to the previous
+; drive if it was changed for the preceeding command.
+;
+RESETDR:CALL    RESETUSR                      ; Z80M: the area travels with the drive.
+    LD    A,(CHGDRV)                          ; Drive change indicated?
+    OR    A
+    RET    Z
+    DEC    A                                  ; Yes, was it a different drive?
+    LD    HL,CDRIVE
+    CP    (HL)
+    RET    Z
+    LD    A,(CDRIVE)                          ; Yes, re-select our old drive.
+    JP    DSKSEL
+;
+;**************************************************************
+;*
+;*           D I R E C T O R Y   C O M M A N D
+;*
+;**************************************************************
+;
+DIRECT:    CALL    CONVFST                    ; Convert file name.
+    CALL    DSELECT                           ; Select indicated drive.
+    LD    HL,FCB+1                            ; Was any file indicated?
+    LD    A,(HL)
+    CP    ' '
+    JP    NZ,DIRECT2
+    LD    B,11                                ; No. Fill field with '?' - same as *.*.
+DIRECT1:LD    (HL),'?'
+    INC    HL
+    DEC    B
+    JP    NZ,DIRECT1
+DIRECT2:LD    E,0                             ; Set initial cursor position.
+    PUSH    DE
+    CALL    SRCHFCB                           ; Get first file name.
+    CALL    Z,NONE                            ; None found at all?
+DIRECT3:JP    Z,DIRECT9                       ; Terminate if no more names.
+    LD    A,(RTNCODE)                         ; Get file's position in segment (0-3).
+    RRCA    
+    RRCA    
+    RRCA    
+    AND    60H                                ; (A)=position*32
+    LD    C,A
+    LD    A,10
+    CALL    EXTRACT                           ; Extract the tenth entry in fcb.
+    RLA                                       ; Check system file status bit.
+    JP    C,DIRECT8                           ; We don't list them.
+;
+; Z80M: DIRWID1 names per line (the controller patches the
+; operands of DIRWID1 and DIRWID2 from the setup; 4 as assembled), '|'
+; between names, no 'A:' in front of a line. One name is 12 columns plus
+; the separator: n names take 13*n-1 columns.
+;
+    POP    DE
+    LD    A,E                                 ; Bump name count.
+    INC    E
+    LD    B,A                                 ; Keep the column, (B) is free until DIRECT5.
+    LD    A,E                                 ; Wrap the counter at the names per line.
+DIRWID1:CP    4                               ; operand patched (names per line)
+    JP    C,DIRECT2A
+    LD    E,0
+DIRECT2A:PUSH    DE
+    LD    A,B
+    OR    A                                   ; At start of line?
+    PUSH    AF
+    JP    NZ,DIRECT4
+    CALL    CRLF                              ; Yes, end this line and start another.
+    JP    DIRECT5
+DIRECT4:LD    A,'|'                           ; Add seperator between file names.
+    CALL    PRINTB
+DIRECT5:LD    B,1                             ; 'extract' each file name character at a time.
+DIRECT6:LD    A,B
+    CALL    EXTRACT
+    AND    7FH                                ; Strip bit 7 (status bit).
+    CP    ' '                                 ; Are we at the end of the name?
+    JP    NZ,DRECT65
+    POP    AF                                 ; Yes, don't print spaces at the end of a line.
+    PUSH    AF
+DIRWID2:CP    3                               ; operand patched (names per line - 1)
+    JP    NZ,DRECT63
+    LD    A,9                                 ; First check for no extension.
+    CALL    EXTRACT
+    AND    7FH
+    CP    ' '
+    JP    Z,DIRECT7                           ; Don't print spaces.
+DRECT63:LD    A,' '                           ; Else print them.
+DRECT65:CALL    PRINTB
+    INC    B                                  ; Bump to next character psoition.
+    LD    A,B
+    CP    12                                  ; End of the name?
+    JP    NC,DIRECT7
+    CP    9                                   ; Nope, starting extension?
+    JP    NZ,DIRECT6
+    CALL    SPACE                             ; Yes, add seperating space.
+    JP    DIRECT6
+DIRECT7:POP    AF                             ; Get the next file name.
+DIRECT8:CALL    CHKCON                        ; First check console, quit on anything.
+    JP    NZ,DIRECT9
+    CALL    SRCHNXT                           ; Get next name.
+    JP    DIRECT3                             ; And continue with our list.
+DIRECT9:POP    DE                             ; Restore the stack and return to command level.
+    JP    GETBACK
+;
+;**************************************************************
+;*
+;*                E R A S E   C O M M A N D
+;*
+;**************************************************************
+;
+ERASE:    CALL    CONVFST                     ; Convert file name.
+    CP    11                                  ; Was '*.*' entered?
+    JP    NZ,ERASE1
+    LD    BC,YESNO                            ; Yes, ask for confirmation.
+    CALL    PLINE
+    CALL    GETINP
+    LD    HL,INBUFF+1
+    DEC    (HL)                               ; Must be exactly 'y'.
+    JP    NZ,CMMND1
+    INC    HL
+    LD    A,(HL)
+    CP    'Y'
+    JP    NZ,CMMND1
+    INC    HL
+    LD    (INPOINT),HL                        ; Save input line pointer.
+ERASE1:    CALL    DSELECT                    ; Select desired disk.
+    LD    DE,FCB
+    CALL    DELETE                            ; Delete the file.
+    INC    A
+    CALL    Z,NONE                            ; Not there?
+    JP    GETBACK                             ; Return to command level now.
+YESNO:    defb    "All (y/n)?",0
+;
+;**************************************************************
+;*
+;*            T Y P E   C O M M A N D
+;*
+;**************************************************************
+;
+TYPE:    CALL    CONVFST                      ; Convert file name.
+    JP    NZ,SYNERR                           ; Wild cards not allowed.
+    CALL    DSELECT                           ; Select indicated drive.
+    CALL    OPENFCB                           ; Open the file.
+    JP    Z,TYPE5                             ; Not there?
+    CALL    CRLF                              ; Ok, start a new line on the screen.
+    LD    HL,NBYTES                           ; Initialize byte counter.
+    LD    (HL),0FFH                           ; Set to read first sector.
+TYPE1:    LD    HL,NBYTES
+TYPE2:    LD    A,(HL)                        ; Have we written the entire sector?
+    CP    128
+    JP    C,TYPE3
+    PUSH    HL                                ; Yes, read in the next one.
+    CALL    READFCB
+    POP    HL
+    JP    NZ,TYPE4                            ; End or error?
+    XOR    A                                  ; Ok, clear byte counter.
+    LD    (HL),A
+TYPE3:    INC    (HL)                         ; Count this byte.
+    LD    HL,TBUFF                            ; And get the (A)th one from the buffer (TBUFF).
+    CALL    ADDHL
+    LD    A,(HL)
+    CP    CNTRLZ                              ; End of file mark?
+    JP    Z,GETBACK
+    CALL    PRINT                             ; No, print it.
+    CALL    CHKCON                            ; Check console, quit if anything ready.
+    JP    NZ,GETBACK
+    JP    TYPE1
+;
+;   Get here on an end of file or read error.
+;
+TYPE4:    DEC    A                            ; Read error?
+    JP    Z,GETBACK
+    CALL    RDERROR                           ; Yes, print message.
+TYPE5:    CALL    RESETDR                     ; And reset proper drive
+    JP    SYNERR                              ; Now print file name with problem.
+;
+;**************************************************************
+;*
+;*            S A V E   C O M M A N D
+;*
+;**************************************************************
+;
+SAVE:    CALL    DECODE                       ; Get numeric number that follows SAVE.
+    PUSH    AF                                ; Save number of pages to write.
+    CALL    CONVFST                           ; Convert file name.
+    JP    NZ,SYNERR                           ; Wild cards not allowed.
+    CALL    DSELECT                           ; Select specified drive.
+    LD    DE,FCB                              ; Now delete this file.
+    PUSH    DE
+    CALL    DELETE
+    POP    DE
+    CALL    CREATE                            ; And create it again.
+    JP    Z,SAVE3                             ; Can't create?
+    XOR    A                                  ; Clear record number byte.
+    LD    (FCB+32),A
+    POP    AF                                 ; Convert pages to sectors.
+    LD    L,A
+    LD    H,0
+    ADD    HL,HL                              ; (HL)=number of sectors to write.
+    LD    DE,TBASE                            ; And we start from here.
+SAVE1:    LD    A,H                           ; Done yet?
+    OR    L
+    JP    Z,SAVE2
+    DEC    HL                                 ; Nope, count this and compute the start
+    PUSH    HL                                ; Of the next 128 byte sector.
+    LD    HL,128
+    ADD    HL,DE
+    PUSH    HL                                ; Save it and set the transfer address.
+    CALL    DMASET
+    LD    DE,FCB                              ; Write out this sector now.
+    CALL    WRTREC
+    POP    DE                                 ; Reset (DE) to the start of the last sector.
+    POP    HL                                 ; Restore sector count.
+    JP    NZ,SAVE3                            ; Write error?
+    JP    SAVE1
+;
+;   Get here after writing all of the file.
+;
+SAVE2:    LD    DE,FCB                        ; Now close the file.
+    CALL    CLOSE
+    INC    A                                  ; Did it close ok?
+    JP    NZ,SAVE4
+;
+;   Print out error message (no space).
+;
+SAVE3:    LD    BC,NOSPACE
+    CALL    PLINE
+SAVE4:    CALL    STDDMA                      ; Reset the standard dma address.
+    JP    GETBACK
+NOSPACE:defb    "No space",0
+;
+;**************************************************************
+;*
+;*           R E N A M E   C O M M A N D
+;*
+;**************************************************************
+;
+RENAME:    CALL    CONVFST                    ; Convert first file name.
+    JP    NZ,SYNERR                           ; Wild cards not allowed.
+    LD    A,(CHGDRV)                          ; Remember any change in drives specified.
+    PUSH    AF
+    CALL    DSELECT                           ; And select this drive.
+    CALL    SRCHFCB                           ; Is this file present?
+    JP    NZ,RENAME6                          ; Yes, print error message.
+    LD    HL,FCB                              ; Yes, move this name into second slot.
+    LD    DE,FCB+16
+    LD    B,16
+    CALL    HL2DE
+    LD    HL,(INPOINT)                        ; Get input pointer.
+    EX    DE,HL
+    CALL    NONBLANK                          ; Get next non blank character.
+    CP    '='                                 ; Only allow an '=' or '_' seperator.
+    JP    Z,RENAME1
+    CP    '_'
+    JP    NZ,RENAME5
+RENAME1:EX    DE,HL
+    INC    HL                                 ; Ok, skip seperator.
+    LD    (INPOINT),HL                        ; Save input line pointer.
+    CALL    CONVFST                           ; Convert this second file name now.
+    JP    NZ,RENAME5                          ; Again, no wild cards.
+    POP    AF                                 ; If a drive was specified, then it
+    LD    B,A                                 ; Must be the same as before.
+    LD    HL,CHGDRV
+    LD    A,(HL)
+    OR    A
+    JP    Z,RENAME2
+    CP    B
+    LD    (HL),B
+    JP    NZ,RENAME5                          ; They were different, error.
+RENAME2:LD    (HL),B                          ; Reset as per the first file specification.
+    XOR    A
+    LD    (FCB),A                             ; Clear the drive byte of the fcb.
+RENAME3:CALL    SRCHFCB                       ; And go look for second file.
+    JP    Z,RENAME4                           ; Doesn't exist?
+    LD    DE,FCB
+    CALL    RENAM                             ; Ok, rename the file.
+    JP    GETBACK
+;
+;   Process rename errors here.
+;
+RENAME4:CALL    NONE                          ; File not there.
+    JP    GETBACK
+RENAME5:CALL    RESETDR                       ; Bad command format.
+    JP    SYNERR
+RENAME6:LD    BC,EXISTS                       ; Destination file already exists.
+    CALL    PLINE
+    JP    GETBACK
+EXISTS:    defb    "File exists",0
+;
+;**************************************************************
+;*
+;*             U S E R   C O M M A N D
+;*
+;**************************************************************
+;
+USER:    CALL    DECODE                       ; Get numeric value following command.
+    CP    16                                  ; Legal user number?
+    JP    NC,SYNERR
+    LD    E,A                                 ; Yes but is there anything else?
+    LD    A,(FCB+1)
+    CP    ' '
+    JP    Z,SYNERR                            ; Yes, that is not allowed.
+    CALL    GETSETUC                          ; Ok, set user code.
+    JP    GETBACK1
+;
+;**************************************************************
+;*
+;*        T R A N S I A N T   P R O G R A M   C O M M A N D
+;*
+;**************************************************************
+;
+; Z80M: CALL VERIFY dropped. It compared PATTRN1 with PATTRN2
+; and halted on a difference; a program that puts its stack at the BDOS
+; entry (Hi-Tech C) overwrites PATTRN2 and, returning by RET, left the
+; machine to halt on the next command.
+;
+UNKNOWN:
+    LD    A,(FCB+1)                           ; Anything to execute?
+    CP    ' '
+    JP    NZ,UNKWN1
+    LD    A,(CHGDRV)                          ; Nope, only a drive change?
+    OR    A
+    JP    Z,GETBACK1                          ; Neither???
+    DEC    A
+    LD    (CDRIVE),A                          ; Ok, store new drive.
+    CALL    MOVECD                            ; Set (TDRIVE) also.
+    CALL    DSKSEL                            ; And select this drive.
+    LD    A,0FFH                              ; Z80M: a bare 'B3:' moves for good, the
+    LD    (CUSER),A                           ; area it set is not given back.
+    JP    GETBACK1                            ; Then return.
+;
+;   Here a file name was typed. Prepare to execute it.
+;
+UNKWN1:    LD    DE,FCB+9                     ; An extension specified?
+    LD    A,(DE)
+    CP    ' '
+    JP    NZ,SYNERR                           ; Yes, not allowed.
+UNKWN2:    PUSH    DE
+    CALL    DSELECT                           ; Select specified drive.
+    POP    DE
+    LD    HL,COMFILE                          ; Set the extension to 'COM'.
+    CALL    MOVE3
+    CALL    OPENFCB                           ; And open this file.
+    JP    Z,PATHSRCH                          ; Z80M: not here, try PATH.
+;
+;   Load in the program.
+;
+UNKWNL:    LD    HL,TBASE                     ; Store the program starting here.
+UNKWN3:    PUSH    HL
+    EX    DE,HL
+    CALL    DMASET                            ; Set transfer address.
+    LD    DE,FCB                              ; And read the next record.
+    CALL    RDREC
+    JP    NZ,UNKWN4                           ; End of file or read error?
+    POP    HL                                 ; Nope, bump pointer for next sector.
+    LD    DE,128
+    ADD    HL,DE
+    LD    DE,CBASE                            ; Enough room for the whole file?
+    LD    A,L
+    SUB    E
+    LD    A,H
+    SBC    A,D
+    JP    NC,UNKWN0                           ; No, it can't fit.
+    JP    UNKWN3
+;
+;   Get here after finished reading.
+;
+UNKWN4:    POP    HL
+    DEC    A                                  ; Normal end of file?
+    JP    NZ,UNKWN0
+    CALL    RESETDR                           ; Yes, reset previous drive.
+    CALL    CONVFST                           ; Convert the first file name that follows
+    LD    HL,CHGDRV                           ; Command name.
+    PUSH    HL
+    LD    A,(HL)                              ; Set drive code in default fcb.
+    LD    (FCB),A
+    LD    A,16                                ; Put second name 16 bytes later.
+    CALL    CONVERT                           ; Convert second file name.
+    POP    HL
+    LD    A,(HL)                              ; And set the drive for this second file.
+    LD    (FCB+16),A
+    XOR    A                                  ; Clear record byte in fcb.
+    LD    (FCB+32),A
+    LD    DE,TFCB                             ; Move it into place at(005Ch).
+    LD    HL,FCB
+    LD    B,33
+    CALL    HL2DE
+    LD    HL,INBUFF+2                         ; Now move the remainder of the input
+UNKWN5:    LD    A,(HL)                       ; Line down to (0080h). Look for a non blank.
+    OR    A                                   ; Or a null.
+    JP    Z,UNKWN6
+    CP    ' '
+    JP    Z,UNKWN6
+    INC    HL
+    JP    UNKWN5
+;
+;   Do the line move now. It ends in a null byte.
+;
+UNKWN6:    LD    B,0                          ; Keep a character count.
+    LD    DE,TBUFF+1                          ; Data gets put here.
+UNKWN7:    LD    A,(HL)                       ; Move it now.
+    LD    (DE),A
+    OR    A
+    JP    Z,UNKWN8
+    INC    B
+    INC    HL
+    INC    DE
+    JP    UNKWN7
+UNKWN8:    LD    A,B                          ; Now store the character count.
+    LD    (TBUFF),A
+    CALL    CRLF                              ; Clean up the screen.
+    CALL    STDDMA                            ; Set standard transfer address.
+    CALL    RESETUSR                          ; Z80M: the program runs in the caller's area.
+    CALL    SETCDRV                           ; Reset current drive.
+    CALL    TBASE                             ; And execute the program.
+;
+;   Transiant programs return here (or reboot).
+;
+    LD    SP,BATCH                            ; Set stack first off.
+    CALL    MOVECD                            ; Move current drive into place (TDRIVE).
+    CALL    DSKSEL                            ; And reselect it.
+    JP    CMMND1                              ; Back to comand mode.
+;
+; Z80M: the program is not where we stand. Without a typed prefix
+; (exclusive, as with DOS) every PATH entry is tried in turn: the
+; controller gives entry n (OUT $80+n) as drive and user in the
+; scratchpad, read before the open reuses it. A candidate is armed exactly
+; like a typed DU: prefix (CHGDRV, CUSER), so the load and RESETDR behave
+; as they do for one; the current DU is skipped.
+;
+PATHSRCH:LD    A,(CHGDRV)                     ; A prefix was typed: no search.
+    OR    A
+    JP    NZ,UNKWN9
+    LD    C,PROPSPATH                         ; Entry 0.
+PATHS1:    LD    A,C
+    OUT    (PROPS),A
+    IN    A,(PROPS)
+    OR    A
+    JP    NZ,UNKWN9                           ; No entry n: 'name?' as before.
+    PUSH    BC
+    IN    A,(SCRATCH+1)                      ; (E)=user.
+    LD    E,A
+    IN    A,(SCRATCH)                         ; (D)=drive+1, as CHGDRV holds it.
+    INC    A
+    LD    D,A
+    PUSH    DE
+    CALL    GETUSR                            ; The caller's area, saved as a
+    LD    (CUSER),A                           ; prefix saves it.
+    POP    DE
+    CP    E
+    JR    NZ,PATHS2
+    LD    A,(CDRIVE)
+    INC    A
+    CP    D
+    JR    Z,PATHS3                            ; Where we stand: tried already.
+PATHS2:    LD    A,D
+    LD    (CHGDRV),A
+    CALL    GETSETUC                          ; User (E).
+    CALL    DSELECT
+    CALL    OPENFCB
+    POP    BC
+    JP    NZ,UNKWNL                           ; Found: load it.
+    PUSH    BC
+PATHS3:    CALL    RESETDR                    ; Area and drive back.
+    POP    BC
+    INC    C
+    JR    PATHS1
+;
+;   Get here if some error occured.
+;
+UNKWN9:    CALL    RESETDR                    ; Inproper format.
+    JP    SYNERR
+UNKWN0:    LD    BC,BADLOAD                   ; Read error or won't fit.
+    CALL    PLINE
+    JP    GETBACK
+BADLOAD:defb    "Bad load",0
+COMFILE:defb    "COM"                          ; Command file extension.
+;
+;   Get here to return to command level. We will reset the
+; previous active drive and then either return to command
+; level directly or print error message and then return.
+;
+GETBACK:CALL    RESETDR                       ; Reset previous drive.
+GETBACK1: CALL    CONVFST                     ; Convert first name in (FCB).
+    LD    A,(FCB+1)                           ; If this was just a drive change request,
+    SUB    ' '                                ; Make sure it was valid.
+    LD    HL,CHGDRV
+    OR    (HL)
+    JP    NZ,SYNERR
+    JP    CMMND1                              ; Ok, return to command level.
+;
+;   ccp stack area. Z80M: 32 bytes, DRI had 16. The DU: parser
+; pushes two words more inside CONVERT; a SYNERR from there in
+; SAVE reached 18 bytes (SAVE's AF, CONVFST, CONVERT's HL/DE/AF, CRLF,
+; PRINTB, PRINT) and overwrote GETBACK1 below: the next DIR hung at its
+; end. With CONVRTO the deepest path is 16 again; the rest is margin.
+;
+    defs    32,0
+CCPSTACK equ    $                            ; End of ccp stack area.
+;
+;   Batch (or SUBMIT) processing information storage.
+;
+BATCH:    defb    0                            ; Batch mode flag (0=not active).
+BATCHFCB: defb    0,"$$$     SUB",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+;
+;   File control block setup by the CCP.
+;
+FCB:    defb    0,"           ",0,0,0,0,0,"           ",0,0,0,0,0
+RTNCODE:defb    0                              ; Status returned from bdos call.
+CDRIVE:    defb    0                           ; Currently active drive.
+CHGDRV:    defb    0                           ; Change in drives flag (0=no change).
+CUSER:    defb    0FFH                         ; Z80M: caller's area during a DU: prefix, $FF none.
+NBYTES:    defw    0                           ; Byte counter used by TYPE.
+;
+;   Room for expansion. Z80M: the padding keeps PATTRN2 at $EC00 and the
+; BDOS entry at $EC06 whatever size the CCP has (fails when it is too big).
+;
+    defs    $EC00-CCPBASE-ASMPC,0               ; ASMPC counts from the org
+;
+;   Note that the following six bytes must match those at
+; (PATTRN1) or cp/m will HALT. Why?
+;
+PATTRN2:defb    0,22,0,0,0,0                   ; (* serial number bytes *).
+;
+;**************************************************************
+;*
+;*                    B D O S   E N T R Y
+;*
+;**************************************************************
+;
+FBASE:    JP    FBASE1
+;
+;   Bdos error table.
+;
+BADSCTR:defw    ERROR1                         ; Bad sector on read or write.
+BADSLCT:defw    ERROR2                         ; Bad disk select.
+RODISK:    defw    ERROR3                      ; Disk is read only.
+ROFILE:    defw    ERROR4                      ; File is read only.
+;
+;   Entry into bdos. (DE) or (E) are the parameters passed. The
+; function number desired is in register (C).
+;
+FBASE1:    EX    DE,HL                        ; Save the (DE) parameters.
+    LD    (PARAMS),HL
+    EX    DE,HL
+    LD    A,E                                 ; And save register (E) in particular.
+    LD    (EPARAM),A
+    LD    HL,0
+    LD    (STATUS),HL                         ; Clear return status.
+    ADD    HL,SP
+    LD    (USRSTACK),HL                       ; Save users stack pointer.
+    LD    SP,STKAREA                          ; And set our own.
+    XOR    A                                  ; Clear auto select storage space.
+    LD    (AUTOFLAG),A
+    LD    (AUTO),A
+    LD    HL,GOBACK                           ; Set return address.
+    PUSH    HL
+    LD    A,C                                 ; Get function number.
+    CP    NFUNCTS                             ; Valid function number?
+    RET    NC
+    LD    C,E                                 ; Keep single register function here.
+    LD    HL,FUNCTNS                          ; Now look thru the function table.
+    LD    E,A
+    LD    D,0                                 ; (DE)=function number.
+    ADD    HL,DE
+    ADD    HL,DE                              ; (HL)=(start of table)+2*(function number).
+    LD    E,(HL)
+    INC    HL
+    LD    D,(HL)                              ; Now (DE)=address for this function.
+    LD    HL,(PARAMS)                         ; Retrieve parameters.
+    EX    DE,HL                               ; Now (DE) has the original parameters.
+    JP    (HL)                                ; Execute desired function.
+;
+;   BDOS function jump table.
+;
+NFUNCTS equ    41                            ; Number of functions in followin table.
+;
+FUNCTNS:defw    WBOOT,GETCON,OUTCON,GETRDR,PUNCH,LIST,DIRCIO,GETIOB
+    defw    SETIOB,PRTSTR,RDBUFF,GETCSTS,GETVER,RSTDSK,SETDSK,OPENFIL
+    defw    CLOSEFIL,GETFST,GETNXT,DELFILE,READSEQ,WRTSEQ,FCREATE
+    defw    RENFILE,GETLOG,GETCRNT,PUTDMA,GETALOC,WRTPRTD,GETROV,SETATTR
+    defw    GETPARM,GETUSER,RDRANDOM,WTRANDOM,FILESIZE,SETRAN,LOGOFF,RTN
+    defw    RTN,WTSPECL
+;
+;   Bdos error message section.
+;
+ERROR1:    LD    HL,BADSEC                    ; Bad sector message.
+    CALL    PRTERR                            ; Print it and get a 1 char responce.
+    CP    CNTRLC                              ; Re-boot request (control-c)?
+    JP    Z,0                                 ; Yes.
+    RET                                       ; No, return to retry i/o function.
+;
+ERROR2:    LD    HL,BADSEL                    ; Bad drive selected.
+    JP    ERROR5
+;
+ERROR3:    LD    HL,DISKRO                    ; Disk is read only.
+    JP    ERROR5
+;
+ERROR4:    LD    HL,FILERO                    ; File is read only.
+;
+ERROR5:    CALL    PRTERR
+    JP    0                                   ; Always reboot on these errors.
+;
+BDOSERR:defb    "Bdos Err On "
+BDOSDRV:defb    " : $"
+BADSEC:    defb    "Bad Sector$"
+BADSEL:    defb    "Select$"
+FILERO:    defb    "File "
+DISKRO:    defb    "R/O$"
+;
+;   Print bdos error message.
+;
+PRTERR:    PUSH    HL                         ; Save second message pointer.
+    CALL    OUTCRLF                           ; Send (cr)(lf).
+    LD    A,(ACTIVE)                          ; Get active drive.
+    ADD    A,'A'                              ; Make ascii.
+    LD    (BDOSDRV),A                         ; And put in message.
+    LD    BC,BDOSERR                          ; And print it.
+    CALL    PRTMESG
+    POP    BC                                 ; Print second message line now.
+    CALL    PRTMESG
+;
+;   Get an input character. We will check our 1 character
+; buffer first. This may be set by the console status routine.
+;
+GETCHAR:LD    HL,CHARBUF                      ; Check character buffer.
+    LD    A,(HL)                              ; Anything present already?
+    LD    (HL),0                              ; ...either case clear it.
+    OR    A
+    RET    NZ                                 ; Yes, use it.
+    JP    CONIN                               ; Nope, go get a character responce.
+;
+;   Input and echo a character.
+;
+GETECHO:CALL    GETCHAR                       ; Input a character.
+    CALL    CHKCHAR                           ; Carriage control?
+    RET    C                                  ; No, a regular control char so don't echo.
+    PUSH    AF                                ; Ok, save character now.
+    LD    C,A
+    CALL    OUTCON                            ; And echo it.
+    POP    AF                                 ; Get character and return.
+    RET    
+;
+;   Check character in (A). Set the zero flag on a carriage
+; control character and the carry flag on any other control
+; character.
+;
+CHKCHAR:CP    CR                              ; Check for carriage return, line feed, backspace,
+    RET    Z                                  ; Or a tab.
+    CP    LF
+    RET    Z
+    CP    TAB
+    RET    Z
+    CP    BS
+    RET    Z
+    CP    ' '                                 ; Other control char? Set carry flag.
+    RET    
+;
+;   Check the console during output. Halt on a control-s, then
+; reboot on a control-c. If anything else is ready, clear the
+; zero flag and return (the calling routine may want to do
+; something).
+;
+CKCONSOL: LD    A,(CHARBUF)                   ; Check buffer.
+    OR    A                                   ; If anything, just return without checking.
+    JP    NZ,CKCON2
+    CALL    CONST                             ; Nothing in buffer. Check console.
+    AND    01H                                ; Look at bit 0.
+    RET    Z                                  ; Return if nothing.
+    CALL    CONIN                             ; Ok, get it.
+    CP    CNTRLS                              ; If not control-s, return with zero cleared.
+    JP    NZ,CKCON1
+    CALL    CONIN                             ; Halt processing until another char
+    CP    CNTRLC                              ; Is typed. Control-c?
+    JP    Z,0                                 ; Yes, reboot now.
+    XOR    A                                  ; No, just pretend nothing was ever ready.
+    RET    
+CKCON1:    LD    (CHARBUF),A                  ; Save character in buffer for later processing.
+CKCON2:    LD    A,1                          ; Set (A) to non zero to mean something is ready.
+    RET    
+;
+;   Output (C) to the screen. If the printer flip-flop flag
+; is set, we will send character to printer also. The console
+; will be checked in the process.
+;
+OUTCHAR:LD    A,(OUTFLAG)                     ; Check output flag.
+    OR    A                                   ; Anything and we won't generate output.
+    JP    NZ,OUTCHR1
+    PUSH    BC
+    CALL    CKCONSOL                          ; Check console (we don't care whats there).
+    POP    BC
+    PUSH    BC
+    CALL    CONOUT                            ; Output (C) to the screen.
+    POP    BC
+    PUSH    BC
+    LD    A,(PRTFLAG)                         ; Check printer flip-flop flag.
+    OR    A
+    CALL    NZ,LIST                           ; Print it also if non-zero.
+    POP    BC
+OUTCHR1:LD    A,C                             ; Update cursors position.
+    LD    HL,CURPOS
+    CP    DEL                                 ; Rubouts don't do anything here.
+    RET    Z
+    INC    (HL)                               ; Bump line pointer.
+    CP    ' '                                 ; And return if a normal character.
+    RET    NC
+    DEC    (HL)                               ; Restore and check for the start of the line.
+    LD    A,(HL)
+    OR    A
+    RET    Z                                  ; Ingnore control characters at the start of the line.
+    LD    A,C
+    CP    BS                                  ; Is it a backspace?
+    JP    NZ,OUTCHR2
+    DEC    (HL)                               ; Yes, backup pointer.
+    RET    
+OUTCHR2:CP    LF                              ; Is it a line feed?
+    RET    NZ                                 ; Ignore anything else.
+    LD    (HL),0                              ; Reset pointer to start of line.
+    RET    
+;
+;   Output (A) to the screen. If it is a control character
+; (other than carriage control), use ^x format.
+;
+SHOWIT:    LD    A,C
+    CALL    CHKCHAR                           ; Check character.
+    JP    NC,OUTCON                           ; Not a control, use normal output.
+    PUSH    AF
+    LD    C,'^'                               ; For a control character, preceed it with '^'.
+    CALL    OUTCHAR
+    POP    AF
+    OR    '@'                                 ; And then use the letter equivelant.
+    LD    C,A
+;
+;   Function to output (C) to the console device and expand tabs
+; if necessary.
+;
+OUTCON:    LD    A,C
+    CP    TAB                                 ; Is it a tab?
+    JP    NZ,OUTCHAR                          ; Use regular output.
+OUTCON1:LD    C,' '                           ; Yes it is, use spaces instead.
+    CALL    OUTCHAR
+    LD    A,(CURPOS)                          ; Go until the cursor is at a multiple of 8
+
+    AND    07H                                ; Position.
+    JP    NZ,OUTCON1
+    RET    
+;
+;   Echo a backspace character. Erase the prevoius character
+; on the screen.
+;
+BACKUP:    CALL    BACKUP1                    ; Backup the screen 1 place.
+    LD    C,' '                               ; Then blank that character.
+    CALL    CONOUT
+BACKUP1:LD    C,BS                            ; Then back space once more.
+    JP    CONOUT
+;
+;   Signal a deleted line. Print a '#' at the end and start
+; over.
+;
+NEWLINE:LD    C,'#'
+    CALL    OUTCHAR                           ; Print this.
+    CALL    OUTCRLF                           ; Start new line.
+NEWLN1:    LD    A,(CURPOS)                   ; Move the cursor to the starting position.
+    LD    HL,STARTING
+    CP    (HL)
+    RET    NC                                 ; There yet?
+    LD    C,' '
+    CALL    OUTCHAR                           ; Nope, keep going.
+    JP    NEWLN1
+;
+;   Output a (cr) (lf) to the console device (screen).
+;
+OUTCRLF:LD    C,CR
+    CALL    OUTCHAR
+    LD    C,LF
+    JP    OUTCHAR
+;
+;   Print message pointed to by (BC). It will end with a '$'.
+;
+PRTMESG:LD    A,(BC)                          ; Check for terminating character.
+    CP    '$'
+    RET    Z
+    INC    BC
+    PUSH    BC                                ; Otherwise, bump pointer and print it.
+    LD    C,A
+    CALL    OUTCON
+    POP    BC
+    JP    PRTMESG
+;
+;   Function to execute a buffered read.
+;
+RDBUFF:    LD    A,(CURPOS)                   ; Use present location as starting one.
+    LD    (STARTING),A
+    LD    HL,(PARAMS)                         ; Get the maximum buffer space.
+    LD    C,(HL)
+    INC    HL                                 ; Point to first available space.
+    PUSH    HL                                ; And save.
+    LD    B,0                                 ; Keep a character count.
+RDBUF1:    PUSH    BC
+    PUSH    HL
+RDBUF2:    CALL    GETCHAR                    ; Get the next input character.
+    AND    7FH                                ; Strip bit 7.
+    POP    HL                                 ; Reset registers.
+    POP    BC
+    CP    CR                                  ; End of the line?
+    JP    Z,RDBUF17
+    CP    LF
+    JP    Z,RDBUF17
+    CP    BS                                  ; How about a backspace or DEL?
+    JP    Z,RDBUFDEL                          ; Z80M: DEL erases like BS
+    CP    DEL                                 ; instead of echoing the character.
+    JP    NZ,RDBUF4
+RDBUFDEL:LD    A,B                            ; Yes, but ignore at the beginning of the line.
+    OR    A
+    JP    Z,RDBUF1
+    DEC    B                                  ; Ok, update counter.
+    LD    A,(CURPOS)                          ; If we backspace to the start of the line,
+    LD    (OUTFLAG),A                         ; Treat as a cancel (control-x).
+    JP    RDBUF10
+RDBUF4:    CP    CNTRLE                       ; Physical end of line?
+    JP    NZ,RDBUF5
+    PUSH    BC                                ; Yes, do it.
+    PUSH    HL
+    CALL    OUTCRLF
+    XOR    A                                  ; And update starting position.
+    LD    (STARTING),A
+    JP    RDBUF2
+RDBUF5:    CP    CNTRLP                       ; Control-p?
+    JP    NZ,RDBUF6
+    PUSH    HL                                ; Yes, flip the print flag filp-flop byte.
+    LD    HL,PRTFLAG
+    LD    A,1                                 ; PRTFLAG=1-PRTFLAG
+    SUB    (HL)
+    LD    (HL),A
+    POP    HL
+    JP    RDBUF1
+RDBUF6:    CP    CNTRLX                       ; Control-x (cancel)?
+    JP    NZ,RDBUF8
+    POP    HL
+RDBUF7:    LD    A,(STARTING)                 ; Yes, backup the cursor to here.
+    LD    HL,CURPOS
+    CP    (HL)
+    JP    NC,RDBUFF                           ; Done yet?
+    DEC    (HL)                               ; No, decrement pointer and output back up one space.
+    CALL    BACKUP
+    JP    RDBUF7
+RDBUF8:    CP    CNTRLU                       ; Cntrol-u (cancel line)?
+    JP    NZ,RDBUF9
+    CALL    NEWLINE                           ; Start a new line.
+    POP    HL
+    JP    RDBUFF
+RDBUF9:    CP    CNTRLR                       ; Control-r?
+    JP    NZ,RDBUF14
+RDBUF10:PUSH    BC                            ; Yes, start a new line and retype the old one.
+    CALL    NEWLINE
+    POP    BC
+    POP    HL
+    PUSH    HL
+    PUSH    BC
+RDBUF11:LD    A,B                             ; Done whole line yet?
+    OR    A
+    JP    Z,RDBUF12
+    INC    HL                                 ; Nope, get next character.
+    LD    C,(HL)
+    DEC    B                                  ; Count it.
+    PUSH    BC
+    PUSH    HL
+    CALL    SHOWIT                            ; And display it.
+    POP    HL
+    POP    BC
+    JP    RDBUF11
+RDBUF12:PUSH    HL                            ; Done with line. If we were displaying
+    LD    A,(OUTFLAG)                         ; Then update cursor position.
+    OR    A
+    JP    Z,RDBUF2
+    LD    HL,CURPOS                           ; Because this line is shorter, we must
+    SUB    (HL)                               ; Back up the cursor (not the screen however)
+    LD    (OUTFLAG),A                         ; Some number of positions.
+RDBUF13:CALL    BACKUP                        ; Note that as long as (OUTFLAG) is non
+    LD    HL,OUTFLAG                          ; Zero, the screen will not be changed.
+    DEC    (HL)
+    JP    NZ,RDBUF13
+    JP    RDBUF2                              ; Now just get the next character.
+;
+;   Just a normal character, put this in our buffer and echo.
+;
+RDBUF14:INC    HL
+    LD    (HL),A                              ; Store character.
+    INC    B                                  ; And count it.
+RDBUF15:PUSH    BC
+    PUSH    HL
+    LD    C,A                                 ; Echo it now.
+    CALL    SHOWIT
+    POP    HL
+    POP    BC
+    LD    A,(HL)                              ; Was it an abort request?
+    CP    CNTRLC                              ; Control-c abort?
+    LD    A,B
+    JP    NZ,RDBUF16
+    CP    1                                   ; Only if at start of line.
+    JP    Z,0
+RDBUF16:CP    C                               ; Nope, have we filled the buffer?
+    JP    C,RDBUF1
+RDBUF17:POP    HL                             ; Yes end the line and return.
+    LD    (HL),B
+    LD    C,CR
+    JP    OUTCHAR                             ; Output (cr) and return.
+;
+;   Function to get a character from the console device.
+;
+GETCON:    CALL    GETECHO                    ; Get and echo.
+    JP    SETSTAT                             ; Save status and return.
+;
+;   Function to get a character from the tape reader device.
+;
+GETRDR:    CALL    READER                     ; Get a character from reader, set status and return.
+    JP    SETSTAT
+;
+;  Function to perform direct console i/o. If (C) contains (FF)
+; then this is an input request. If (C) contains (FE) then
+; this is a status request. Otherwise we are to output (C).
+;
+DIRCIO:    LD    A,C                          ; Test for (FF).
+    INC    A
+    JP    Z,DIRC1
+    INC    A                                  ; Test for (FE).
+    JP    Z,CONST
+    JP    CONOUT                              ; Just output (C).
+DIRC1:    CALL    CONST                       ; This is an input request.
+    OR    A
+    JP    Z,GOBACK1                           ; Not ready? Just return (directly).
+    CALL    CONIN                             ; Yes, get character.
+    JP    SETSTAT                             ; Set status and return.
+;
+;   Function to return the i/o byte.
+;
+GETIOB:    LD    A,(IOBYTE)
+    JP    SETSTAT
+;
+;   Function to set the i/o byte.
+;
+SETIOB:    LD    HL,IOBYTE
+    LD    (HL),C
+    RET    
+;
+;   Function to print the character string pointed to by (DE)
+; on the console device. The string ends with a '$'.
+;
+PRTSTR:    EX    DE,HL
+    LD    C,L
+    LD    B,H                                 ; Now (BC) points to it.
+    JP    PRTMESG
+;
+;   Function to interigate the console device.
+;
+GETCSTS:CALL    CKCONSOL
+;
+;   Get here to set the status and return to the cleanup
+; section. Then back to the user.
+;
+SETSTAT:LD    (STATUS),A
+RTN:    RET    
+;
+;   Set the status to 1 (read or write error code).
+;
+IOERR1:    LD    A,1
+    JP    SETSTAT
+;
+OUTFLAG:defb    0                              ; Output flag (non zero means no output).
+STARTING: defb    2                            ; Starting position for cursor.
+CURPOS:    defb    0                           ; Cursor position (0=start of line).
+PRTFLAG:defb    0                              ; Printer flag (control-p toggle). List if non zero.
+CHARBUF:defb    0                              ; Single input character buffer.
+;
+;   Stack area for BDOS calls.
+;
+USRSTACK: defw    0                            ; Save users stack pointer here.
+;
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+STKAREA equ    $                             ; End of stack area.
+;
+USERNO:    defb    0                           ; Current user number.
+ACTIVE:    defb    0                           ; Currently active drive.
+PARAMS:    defw    0                           ; Save (DE) parameters here on entry.
+STATUS:    defw    0                           ; Status returned from bdos function.
+;
+;   Select error occured, jump to error routine.
+;
+SLCTERR:LD    HL,BADSLCT
+;
+;   Jump to (HL) indirectly.
+;
+JUMPHL:    LD    E,(HL)
+    INC    HL
+    LD    D,(HL)                              ; Now (DE) contain the desired address.
+    EX    DE,HL
+    JP    (HL)
+;
+;   Block move. (DE) to (HL), (C) bytes total.
+;
+DE2HL:    INC    C                            ; Is count down to zero?
+DE2HL1:    DEC    C
+    RET    Z                                  ; Yes, we are done.
+    LD    A,(DE)                              ; No, move one more byte.
+    LD    (HL),A
+    INC    DE
+    INC    HL
+    JP    DE2HL1                              ; And repeat.
+;
+;   Select the desired drive.
+;
+SELECT:    LD    A,(ACTIVE)                   ; Get active disk.
+    LD    C,A
+    CALL    SELDSK                            ; Select it.
+    LD    A,H                                 ; Valid drive?
+    OR    L                                   ; Valid drive?
+    RET    Z                                  ; Return if not.
+;
+;   Here, the BIOS returned the address of the parameter block
+; in (HL). We will extract the necessary pointers and save them.
+;
+    LD    E,(HL)                              ; Yes, get address of translation table into (DE).
+    INC    HL
+    LD    D,(HL)
+    INC    HL
+    LD    (SCRATCH1),HL                       ; Save pointers to scratch areas.
+    INC    HL
+    INC    HL
+    LD    (SCRATCH2),HL                       ; Ditto.
+    INC    HL
+    INC    HL
+    LD    (SCRATCH3),HL                       ; Ditto.
+    INC    HL
+    INC    HL
+    EX    DE,HL                               ; Now save the translation table address.
+    LD    (XLATE),HL
+    LD    HL,DIRBUF                           ; Put the next 8 bytes here.
+    LD    C,8                                 ; They consist of the directory buffer
+    CALL    DE2HL                             ; Pointer, parameter block pointer,
+    LD    HL,(DISKPB)                         ; Check and allocation vectors.
+    EX    DE,HL
+    LD    HL,SECTORS                          ; Move parameter block into our ram.
+    LD    C,15                                ; It is 15 bytes long.
+    CALL    DE2HL
+    LD    HL,(DSKSIZE)                        ; Check disk size.
+    LD    A,H                                 ; More than 256 blocks on this?
+    LD    HL,BIGDISK
+    LD    (HL),0FFH                           ; Set to samll.
+    OR    A
+    JP    Z,SELECT1
+    LD    (HL),0                              ; Wrong, set to large.
+SELECT1:LD    A,0FFH                          ; Clear the zero flag.
+    OR    A
+    RET    
+;
+;   Routine to home the disk track head and clear pointers.
+;
+HOMEDRV:CALL    HOME                          ; Home the head.
+    XOR    A
+    LD    HL,(SCRATCH2)                       ; Set our track pointer also.
+    LD    (HL),A
+    INC    HL
+    LD    (HL),A
+    LD    HL,(SCRATCH3)                       ; And our sector pointer.
+    LD    (HL),A
+    INC    HL
+    LD    (HL),A
+    RET    
+;
+;   Do the actual disk read and check the error return status.
+;
+DOREAD:    CALL    READ
+    JP    IORET
+;
+;   Do the actual disk write and handle any bios error.
+;
+DOWRITE:CALL    WRITE
+IORET:    OR    A
+    RET    Z                                  ; Return unless an error occured.
+    LD    HL,BADSCTR                          ; Bad read/write on this sector.
+    JP    JUMPHL
+;
+;   Routine to select the track and sector that the desired
+; block number falls in.
+;
+TRKSEC:    LD    HL,(FILEPOS)                 ; Get position of last accessed file
+    LD    C,2                                 ; In directory and compute sector #.
+    CALL    SHIFTR                            ; Sector #=file-position/4.
+    LD    (BLKNMBR),HL                        ; Save this as the block number of interest.
+    LD    (CKSUMTBL),HL                       ; What's it doing here too?
+;
+;   if the sector number has already been set (BLKNMBR), enter
+; at this point.
+;
+TRKSEC1:LD    HL,BLKNMBR
+    LD    C,(HL)                              ; Move sector number into (BC).
+    INC    HL
+    LD    B,(HL)
+    LD    HL,(SCRATCH3)                       ; Get current sector number and
+    LD    E,(HL)                              ; Move this into (DE).
+    INC    HL
+    LD    D,(HL)
+    LD    HL,(SCRATCH2)                       ; Get current track number.
+    LD    A,(HL)                              ; And this into (HL).
+    INC    HL
+    LD    H,(HL)
+    LD    L,A
+TRKSEC2:LD    A,C                             ; Is desired sector before current one?
+    SUB    E
+    LD    A,B
+    SBC    A,D
+    JP    NC,TRKSEC3
+    PUSH    HL                                ; Yes, decrement sectors by one track.
+    LD    HL,(SECTORS)                        ; Get sectors per track.
+    LD    A,E
+    SUB    L
+    LD    E,A
+    LD    A,D
+    SBC    A,H
+    LD    D,A                                 ; Now we have backed up one full track.
+    POP    HL
+    DEC    HL                                 ; Adjust track counter.
+    JP    TRKSEC2
+TRKSEC3:PUSH    HL                            ; Desired sector is after current one.
+    LD    HL,(SECTORS)                        ; Get sectors per track.
+    ADD    HL,DE                              ; Bump sector pointer to next track.
+    JP    C,TRKSEC4
+    LD    A,C                                 ; Is desired sector now before current one?
+    SUB    L
+    LD    A,B
+    SBC    A,H
+    JP    C,TRKSEC4
+    EX    DE,HL                               ; Not yes, increment track counter
+    POP    HL                                 ; And continue until it is.
+    INC    HL
+    JP    TRKSEC3
+;
+;   here we have determined the track number that contains the
+; desired sector.
+;
+TRKSEC4:POP    HL                             ; Get track number (HL).
+    PUSH    BC
+    PUSH    DE
+    PUSH    HL
+    EX    DE,HL
+    LD    HL,(OFFSET)                         ; Adjust for first track offset.
+    ADD    HL,DE
+    LD    B,H
+    LD    C,L
+    CALL    SETTRK                            ; Select this track.
+    POP    DE                                 ; Reset current track pointer.
+    LD    HL,(SCRATCH2)
+    LD    (HL),E
+    INC    HL
+    LD    (HL),D
+    POP    DE
+    LD    HL,(SCRATCH3)                       ; Reset the first sector on this track.
+    LD    (HL),E
+    INC    HL
+    LD    (HL),D
+    POP    BC
+    LD    A,C                                 ; Now subtract the desired one.
+    SUB    E                                  ; To make it relative (1-# sectors/track).
+    LD    C,A
+    LD    A,B
+    SBC    A,D
+    LD    B,A
+    LD    HL,(XLATE)                          ; Translate this sector according to this table.
+    EX    DE,HL
+    CALL    SECTRN                            ; Let the bios translate it.
+    LD    C,L
+    LD    B,H
+    JP    SETSEC                              ; And select it.
+;
+;   Compute block number from record number (SAVNREC) and
+; extent number (SAVEXT).
+;
+GETBLOCK: LD    HL,BLKSHFT                    ; Get logical to physical conversion.
+    LD    C,(HL)                              ; Note that this is base 2 log of ratio.
+    LD    A,(SAVNREC)                         ; Get record number.
+GETBLK1:OR    A                               ; Compute (A)=(A)/2^BLKSHFT.
+    RRA    
+    DEC    C
+    JP    NZ,GETBLK1
+    LD    B,A                                 ; Save result in (B).
+    LD    A,8
+    SUB    (HL)
+    LD    C,A                                 ; Compute (C)=8-BLKSHFT.
+    LD    A,(SAVEXT)
+GETBLK2:DEC    C                              ; Compute (A)=SAVEXT*2^(8-BLKSHFT).
+    JP    Z,GETBLK3
+    OR    A
+    RLA    
+    JP    GETBLK2
+GETBLK3:ADD    A,B
+    RET    
+;
+;   Routine to extract the (BC) block byte from the fcb pointed
+; to by (PARAMS). If this is a big-disk, then these are 16 bit
+; block numbers, else they are 8 bit numbers.
+; Number is returned in (HL).
+;
+EXTBLK:    LD    HL,(PARAMS)                  ; Get fcb address.
+    LD    DE,16                               ; Block numbers start 16 bytes into fcb.
+    ADD    HL,DE
+    ADD    HL,BC
+    LD    A,(BIGDISK)                         ; Are we using a big-disk?
+    OR    A
+    JP    Z,EXTBLK1
+    LD    L,(HL)                              ; No, extract an 8 bit number from the fcb.
+    LD    H,0
+    RET    
+EXTBLK1:ADD    HL,BC                          ; Yes, extract a 16 bit number.
+    LD    E,(HL)
+    INC    HL
+    LD    D,(HL)
+    EX    DE,HL                               ; Return in (HL).
+    RET    
+;
+;   Compute block number.
+;
+COMBLK:    CALL    GETBLOCK
+    LD    C,A
+    LD    B,0
+    CALL    EXTBLK
+    LD    (BLKNMBR),HL
+    RET    
+;
+;   Check for a zero block number (unused).
+;
+CHKBLK:    LD    HL,(BLKNMBR)
+    LD    A,L                                 ; Is it zero?
+    OR    H
+    RET    
+;
+;   Adjust physical block (BLKNMBR) and convert to logical
+; sector (LOGSECT). This is the starting sector of this block.
+; The actual sector of interest is then added to this and the
+; resulting sector number is stored back in (BLKNMBR). This
+; will still have to be adjusted for the track number.
+;
+LOGICAL:LD    A,(BLKSHFT)                     ; Get log2(physical/logical sectors).
+    LD    HL,(BLKNMBR)                        ; Get physical sector desired.
+LOGICL1:ADD    HL,HL                          ; Compute logical sector number.
+    DEC    A                                  ; Note logical sectors are 128 bytes long.
+    JP    NZ,LOGICL1
+    LD    (LOGSECT),HL                        ; Save logical sector.
+    LD    A,(BLKMASK)                         ; Get block mask.
+    LD    C,A
+    LD    A,(SAVNREC)                         ; Get next sector to access.
+    AND    C                                  ; Extract the relative position within physical block.
+    OR    L                                   ; And add it too logical sector.
+    LD    L,A
+    LD    (BLKNMBR),HL                        ; And store.
+    RET    
+;
+;   Set (HL) to point to extent byte in fcb.
+;
+SETEXT:    LD    HL,(PARAMS)
+    LD    DE,12                               ; It is the twelth byte.
+    ADD    HL,DE
+    RET    
+;
+;   Set (HL) to point to record count byte in fcb and (DE) to
+; next record number byte.
+;
+SETHLDE:LD    HL,(PARAMS)
+    LD    DE,15                               ; Record count byte (#15).
+    ADD    HL,DE
+    EX    DE,HL
+    LD    HL,17                               ; Next record number (#32).
+    ADD    HL,DE
+    RET    
+;
+;   Save current file data from fcb.
+;
+STRDATA:CALL    SETHLDE
+    LD    A,(HL)                              ; Get and store record count byte.
+    LD    (SAVNREC),A
+    EX    DE,HL
+    LD    A,(HL)                              ; Get and store next record number byte.
+    LD    (SAVNXT),A
+    CALL    SETEXT                            ; Point to extent byte.
+    LD    A,(EXTMASK)                         ; Get extent mask.
+    AND    (HL)
+    LD    (SAVEXT),A                          ; And save extent here.
+    RET    
+;
+;   Set the next record to access. If (MODE) is set to 2, then
+; the last record byte (SAVNREC) has the correct number to access.
+; For sequential access, (MODE) will be equal to 1.
+;
+SETNREC:CALL    SETHLDE
+    LD    A,(MODE)                            ; Get sequential flag (=1).
+    CP    2                                   ; A 2 indicates that no adder is needed.
+    JP    NZ,STNREC1
+    XOR    A                                  ; Clear adder (random access?).
+STNREC1:LD    C,A
+    LD    A,(SAVNREC)                         ; Get last record number.
+    ADD    A,C                                ; Increment record count.
+    LD    (HL),A                              ; And set fcb's next record byte.
+    EX    DE,HL
+    LD    A,(SAVNXT)                          ; Get next record byte from storage.
+    LD    (HL),A                              ; And put this into fcb as number of records used.
+    RET    
+;
+;   Shift (HL) right (C) bits.
+;
+SHIFTR:    INC    C
+SHIFTR1:DEC    C
+    RET    Z
+    LD    A,H
+    OR    A
+    RRA    
+    LD    H,A
+    LD    A,L
+    RRA    
+    LD    L,A
+    JP    SHIFTR1
+;
+;   Compute the check-sum for the directory buffer. Return
+; integer sum in (A).
+;
+CHECKSUM: LD    C,128                         ; Length of buffer.
+    LD    HL,(DIRBUF)                         ; Get its location.
+    XOR    A                                  ; Clear summation byte.
+CHKSUM1:ADD    A,(HL)                         ; And compute sum ignoring carries.
+    INC    HL
+    DEC    C
+    JP    NZ,CHKSUM1
+    RET    
+;
+;   Shift (HL) left (C) bits.
+;
+SHIFTL:    INC    C
+SHIFTL1:DEC    C
+    RET    Z
+    ADD    HL,HL                              ; Shift left 1 bit.
+    JP    SHIFTL1
+;
+;   Routine to set a bit in a 16 bit value contained in (BC).
+; The bit set depends on the current drive selection.
+;
+SETBIT:    PUSH    BC                         ; Save 16 bit word.
+    LD    A,(ACTIVE)                          ; Get active drive.
+    LD    C,A
+    LD    HL,1
+    CALL    SHIFTL                            ; Shift bit 0 into place.
+    POP    BC                                 ; Now 'or' this with the original word.
+    LD    A,C
+    OR    L
+    LD    L,A                                 ; Low byte done, do high byte.
+    LD    A,B
+    OR    H
+    LD    H,A
+    RET    
+;
+;   Extract the write protect status bit for the current drive.
+; The result is returned in (A), bit 0.
+;
+GETWPRT:LD    HL,(WRTPRT)                     ; Get status bytes.
+    LD    A,(ACTIVE)                          ; Which drive is current?
+    LD    C,A
+    CALL    SHIFTR                            ; Shift status such that bit 0 is the
+    LD    A,L                                 ; One of interest for this drive.
+    AND    01H                                ; And isolate it.
+    RET    
+;
+;   Function to write protect the current disk.
+;
+WRTPRTD:LD    HL,WRTPRT                       ; Point to status word.
+    LD    C,(HL)                              ; Set (BC) equal to the status.
+    INC    HL
+    LD    B,(HL)
+    CALL    SETBIT                            ; And set this bit according to current drive.
+    LD    (WRTPRT),HL                         ; Then save.
+    LD    HL,(DIRSIZE)                        ; Now save directory size limit.
+    INC    HL                                 ; Remember the last one.
+    EX    DE,HL
+    LD    HL,(SCRATCH1)                       ; And store it here.
+    LD    (HL),E                              ; Put low byte.
+    INC    HL
+    LD    (HL),D                              ; Then high byte.
+    RET    
+;
+;   Check for a read only file.
+;
+CHKROFL:CALL    FCB2HL                        ; Set (HL) to file entry in directory buffer.
+CKROF1:    LD    DE,9                         ; Look at bit 7 of the ninth byte.
+    ADD    HL,DE
+    LD    A,(HL)
+    RLA    
+    RET    NC                                 ; Return if ok.
+    LD    HL,ROFILE                           ; Else, print error message and terminate.
+    JP    JUMPHL
+;
+;   Check the write protect status of the active disk.
+;
+CHKWPRT:CALL    GETWPRT
+    RET    Z                                  ; Return if ok.
+    LD    HL,RODISK                           ; Else print message and terminate.
+    JP    JUMPHL
+;
+;   Routine to set (HL) pointing to the proper entry in the
+; directory buffer.
+;
+FCB2HL:    LD    HL,(DIRBUF)                  ; Get address of buffer.
+    LD    A,(FCBPOS)                          ; Relative position of file.
+;
+;   Routine to add (A) to (HL).
+;
+ADDA2HL:ADD    A,L
+    LD    L,A
+    RET    NC
+    INC    H                                  ; Take care of any carry.
+    RET    
+;
+;   Routine to get the 's2' byte from the fcb supplied in
+; the initial parameter specification.
+;
+GETS2:    LD    HL,(PARAMS)                   ; Get address of fcb.
+    LD    DE,14                               ; Relative position of 's2'.
+    ADD    HL,DE
+    LD    A,(HL)                              ; Extract this byte.
+    RET    
+;
+;   Clear the 's2' byte in the fcb.
+;
+CLEARS2:CALL    GETS2                         ; This sets (HL) pointing to it.
+    LD    (HL),0                              ; Now clear it.
+    RET    
+;
+;   Set bit 7 in the 's2' byte of the fcb.
+;
+SETS2B7:CALL    GETS2                         ; Get the byte.
+    OR    80H                                 ; And set bit 7.
+    LD    (HL),A                              ; Then store.
+    RET    
+;
+;   Compare (FILEPOS) with (SCRATCH1) and set flags based on
+; the difference. This checks to see if there are more file
+; names in the directory. We are at (FILEPOS) and there are
+; (SCRATCH1) of them to check.
+;
+MOREFLS:LD    HL,(FILEPOS)                    ; We are here.
+    EX    DE,HL
+    LD    HL,(SCRATCH1)                       ; And don't go past here.
+    LD    A,E                                 ; Compute difference but don't keep.
+    SUB    (HL)
+    INC    HL
+    LD    A,D
+    SBC    A,(HL)                             ; Set carry if no more names.
+    RET    
+;
+;   Call this routine to prevent (SCRATCH1) from being greater
+; than (FILEPOS).
+;
+CHKNMBR:CALL    MOREFLS                       ; SCRATCH1 too big?
+    RET    C
+    INC    DE                                 ; Yes, reset it to (FILEPOS).
+    LD    (HL),D
+    DEC    HL
+    LD    (HL),E
+    RET    
+;
+;   Compute (HL)=(DE)-(HL)
+;
+SUBHL:    LD    A,E                           ; Compute difference.
+    SUB    L
+    LD    L,A                                 ; Store low byte.
+    LD    A,D
+    SBC    A,H
+    LD    H,A                                 ; And then high byte.
+    RET    
+;
+;   Set the directory checksum byte.
+;
+SETDIR:    LD    C,0FFH
+;
+;   Routine to set or compare the directory checksum byte. If
+; (C)=0ffh, then this will set the checksum byte. Else the byte
+; will be checked. If the check fails (the disk has been changed),
+; then this disk will be write protected.
+;
+CHECKDIR: LD    HL,(CKSUMTBL)
+    EX    DE,HL
+    LD    HL,(ALLOC1)
+    CALL    SUBHL
+    RET    NC                                 ; Ok if (CKSUMTBL) > (ALLOC1), so return.
+    PUSH    BC
+    CALL    CHECKSUM                          ; Else compute checksum.
+    LD    HL,(CHKVECT)                        ; Get address of checksum table.
+    EX    DE,HL
+    LD    HL,(CKSUMTBL)
+    ADD    HL,DE                              ; Set (HL) to point to byte for this drive.
+    POP    BC
+    INC    C                                  ; Set or check ?
+    JP    Z,CHKDIR1
+    CP    (HL)                                ; Check them.
+    RET    Z                                  ; Return if they are the same.
+    CALL    MOREFLS                           ; Not the same, do we care?
+    RET    NC
+    CALL    WRTPRTD                           ; Yes, mark this as write protected.
+    RET    
+CHKDIR1:LD    (HL),A                          ; Just set the byte.
+    RET    
+;
+;   Do a write to the directory of the current disk.
+;
+DIRWRITE: CALL    SETDIR                      ; Set checksum byte.
+    CALL    DIRDMA                            ; Set directory dma address.
+    LD    C,1                                 ; Tell the bios to actually write.
+    CALL    DOWRITE                           ; Then do the write.
+    JP    DEFDMA
+;
+;   Read from the directory.
+;
+DIRREAD:CALL    DIRDMA                        ; Set the directory dma address.
+    CALL    DOREAD                            ; And read it.
+;
+;   Routine to set the dma address to the users choice.
+;
+DEFDMA:    LD    HL,USERDMA                   ; Reset the default dma address and return.
+    JP    DIRDMA1
+;
+;   Routine to set the dma address for directory work.
+;
+DIRDMA:    LD    HL,DIRBUF
+;
+;   Set the dma address. On entry, (HL) points to
+; word containing the desired dma address.
+;
+DIRDMA1:LD    C,(HL)
+    INC    HL
+    LD    B,(HL)                              ; Setup (BC) and go to the bios to set it.
+    JP    SETDMA
+;
+;   Move the directory buffer into user's dma space.
+;
+MOVEDIR:LD    HL,(DIRBUF)                     ; Buffer is located here, and
+    EX    DE,HL
+    LD    HL,(USERDMA)                        ; Put it here.
+    LD    C,128                               ; This is its length.
+    JP    DE2HL                               ; Move it now and return.
+;
+;   Check (FILEPOS) and set the zero flag if it equals 0ffffh.
+;
+CKFILPOS: LD    HL,FILEPOS
+    LD    A,(HL)
+    INC    HL
+    CP    (HL)                                ; Are both bytes the same?
+    RET    NZ
+    INC    A                                  ; Yes, but are they each 0ffh?
+    RET    
+;
+;   Set location (FILEPOS) to 0ffffh.
+;
+STFILPOS: LD    HL,0FFFFH
+    LD    (FILEPOS),HL
+    RET    
+;
+;   Move on to the next file position within the current
+; directory buffer. If no more exist, set pointer to 0ffffh
+; and the calling routine will check for this. Enter with (C)
+; equal to 0ffh to cause the checksum byte to be set, else we
+; will check this disk and set write protect if checksums are
+; not the same (applies only if another directory sector must
+; be read).
+;
+NXENTRY:LD    HL,(DIRSIZE)                    ; Get directory entry size limit.
+    EX    DE,HL
+    LD    HL,(FILEPOS)                        ; Get current count.
+    INC    HL                                 ; Go on to the next one.
+    LD    (FILEPOS),HL
+    CALL    SUBHL                             ; (HL)=(DIRSIZE)-(FILEPOS)
+    JP    NC,NXENT1                           ; Is there more room left?
+    JP    STFILPOS                            ; No. Set this flag and return.
+NXENT1:    LD    A,(FILEPOS)                  ; Get file position within directory.
+    AND    03H                                ; Only look within this sector (only 4 entries fit).
+    LD    B,5                                 ; Convert to relative position (32 bytes each).
+NXENT2:    ADD    A,A                         ; Note that this is not efficient code.
+    DEC    B                                  ; 5 'ADD A's would be better.
+    JP    NZ,NXENT2
+    LD    (FCBPOS),A                          ; Save it as position of fcb.
+    OR    A
+    RET    NZ                                 ; Return if we are within buffer.
+    PUSH    BC
+    CALL    TRKSEC                            ; We need the next directory sector.
+    CALL    DIRREAD
+    POP    BC
+    JP    CHECKDIR
+;
+;   Routine to to get a bit from the disk space allocation
+; map. It is returned in (A), bit position 0. On entry to here,
+; set (BC) to the block number on the disk to check.
+; On return, (D) will contain the original bit position for
+; this block number and (HL) will point to the address for it.
+;
+CKBITMAP: LD    A,C                           ; Determine bit number of interest.
+    AND    07H                                ; Compute (D)=(E)=(C and 7)+1.
+    INC    A
+    LD    E,A                                 ; Save particular bit number.
+    LD    D,A
+;
+;   compute (BC)=(BC)/8.
+;
+    LD    A,C
+    RRCA                                      ; Now shift right 3 bits.
+    RRCA    
+    RRCA    
+    AND    1FH                                ; And clear bits 7,6,5.
+    LD    C,A
+    LD    A,B
+    ADD    A,A                                ; Now shift (B) into bits 7,6,5.
+    ADD    A,A
+    ADD    A,A
+    ADD    A,A
+    ADD    A,A
+    OR    C                                   ; And add in (C).
+    LD    C,A                                 ; Ok, (C) ha been completed.
+    LD    A,B                                 ; Is there a better way of doing this?
+    RRCA    
+    RRCA    
+    RRCA    
+    AND    1FH
+    LD    B,A                                 ; And now (B) is completed.
+;
+;   use this as an offset into the disk space allocation
+; table.
+;
+    LD    HL,(ALOCVECT)
+    ADD    HL,BC
+    LD    A,(HL)                              ; Now get correct byte.
+CKBMAP1:RLCA                                  ; Get correct bit into position 0.
+    DEC    E
+    JP    NZ,CKBMAP1
+    RET    
+;
+;   Set or clear the bit map such that block number (BC) will be marked
+; as used. On entry, if (E)=0 then this bit will be cleared, if it equals
+; 1 then it will be set (don't use anyother values).
+;
+STBITMAP: PUSH    DE
+    CALL    CKBITMAP                          ; Get the byte of interest.
+    AND    0FEH                               ; Clear the affected bit.
+    POP    BC
+    OR    C                                   ; And now set it acording to (C).
+;
+;  entry to restore the original bit position and then store
+; in table. (A) contains the value, (D) contains the bit
+; position (1-8), and (HL) points to the address within the
+; space allocation table for this byte.
+;
+STBMAP1:RRCA                                  ; Restore original bit position.
+    DEC    D
+    JP    NZ,STBMAP1
+    LD    (HL),A                              ; And stor byte in table.
+    RET    
+;
+;   Set/clear space used bits in allocation map for this file.
+; On entry, (C)=1 to set the map and (C)=0 to clear it.
+;
+SETFILE:CALL    FCB2HL                        ; Get address of fcb
+    LD    DE,16
+    ADD    HL,DE                              ; Get to block number bytes.
+    PUSH    BC
+    LD    C,17                                ; Check all 17 bytes (max) of table.
+SETFL1:    POP    DE
+    DEC    C                                  ; Done all bytes yet?
+    RET    Z
+    PUSH    DE
+    LD    A,(BIGDISK)                         ; Check disk size for 16 bit block numbers.
+    OR    A
+    JP    Z,SETFL2
+    PUSH    BC                                ; Only 8 bit numbers. set (BC) to this one.
+    PUSH    HL
+    LD    C,(HL)                              ; Get low byte from table, always
+    LD    B,0                                 ; Set high byte to zero.
+    JP    SETFL3
+SETFL2:    DEC    C                           ; For 16 bit block numbers, adjust counter.
+    PUSH    BC
+    LD    C,(HL)                              ; Now get both the low and high bytes.
+    INC    HL
+    LD    B,(HL)
+    PUSH    HL
+SETFL3:    LD    A,C                          ; Block used?
+    OR    B
+    JP    Z,SETFL4
+    LD    HL,(DSKSIZE)                        ; Is this block number within the
+    LD    A,L                                 ; Space on the disk?
+    SUB    C
+    LD    A,H
+    SBC    A,B
+    CALL    NC,STBITMAP                       ; Yes, set the proper bit.
+SETFL4:    POP    HL                          ; Point to next block number in fcb.
+    INC    HL
+    POP    BC
+    JP    SETFL1
+;
+;   Construct the space used allocation bit map for the active
+; drive. If a file name starts with '$' and it is under the
+; current user number, then (STATUS) is set to minus 1. Otherwise
+; it is not set at all.
+;
+BITMAP:    LD    HL,(DSKSIZE)                 ; Compute size of allocation table.
+    LD    C,3
+    CALL    SHIFTR                            ; (HL)=(HL)/8.
+    INC    HL                                 ; At lease 1 byte.
+    LD    B,H
+    LD    C,L                                 ; Set (BC) to the allocation table length.
+;
+;   Initialize the bitmap for this drive. Right now, the first
+; two bytes are specified by the disk parameter block. However
+; a patch could be entered here if it were necessary to setup
+; this table in a special mannor. For example, the bios could
+; determine locations of 'bad blocks' and set them as already
+; 'used' in the map.
+;
+    LD    HL,(ALOCVECT)                       ; Now zero out the table now.
+BITMAP1:LD    (HL),0
+    INC    HL
+    DEC    BC
+    LD    A,B
+    OR    C
+    JP    NZ,BITMAP1
+    LD    HL,(ALLOC0)                         ; Get initial space used by directory.
+    EX    DE,HL
+    LD    HL,(ALOCVECT)                       ; And put this into map.
+    LD    (HL),E
+    INC    HL
+    LD    (HL),D
+;
+;   End of initialization portion.
+;
+    CALL    HOMEDRV                           ; Now home the drive.
+    LD    HL,(SCRATCH1)
+    LD    (HL),3                              ; Force next directory request to read
+    INC    HL                                 ; In a sector.
+    LD    (HL),0
+    CALL    STFILPOS                          ; Clear initial file position also.
+BITMAP2:LD    C,0FFH                          ; Read next file name in directory
+    CALL    NXENTRY                           ; And set checksum byte.
+    CALL    CKFILPOS                          ; Is there another file?
+    RET    Z
+    CALL    FCB2HL                            ; Yes, get its address.
+    LD    A,0E5H
+    CP    (HL)                                ; Empty file entry?
+    JP    Z,BITMAP2
+    LD    A,(USERNO)                          ; No, correct user number?
+    CP    (HL)
+    JP    NZ,BITMAP3
+    INC    HL
+    LD    A,(HL)                              ; Yes, does name start with a '$'?
+    SUB    '$'
+    JP    NZ,BITMAP3
+    DEC    A                                  ; Yes, set atatus to minus one.
+    LD    (STATUS),A
+BITMAP3:LD    C,1                             ; Now set this file's space as used in bit map.
+    CALL    SETFILE
+    CALL    CHKNMBR                           ; Keep (SCRATCH1) in bounds.
+    JP    BITMAP2
+;
+;   Set the status (STATUS) and return.
+;
+STSTATUS: LD    A,(FNDSTAT)
+    JP    SETSTAT
+;
+;   Check extents in (A) and (C). Set the zero flag if they
+; are the same. The number of 16k chunks of disk space that
+; the directory extent covers is expressad is (EXTMASK+1).
+; No registers are modified.
+;
+SAMEXT:    PUSH    BC
+    PUSH    AF
+    LD    A,(EXTMASK)                         ; Get extent mask and use it to
+    CPL                                       ; To compare both extent numbers.
+    LD    B,A                                 ; Save resulting mask here.
+    LD    A,C                                 ; Mask first extent and save in (C).
+    AND    B
+    LD    C,A
+    POP    AF                                 ; Now mask second extent and compare
+    AND    B                                  ; With the first one.
+    SUB    C
+    AND    1FH                                ; (* only check buts 0-4 *)
+    POP    BC                                 ; The zero flag is set if they are the same.
+    RET                                       ; Restore (BC) and return.
+;
+;   Search for the first occurence of a file name. On entry,
+; register (C) should contain the number of bytes of the fcb
+; that must match.
+;
+FINDFST:LD    A,0FFH
+    LD    (FNDSTAT),A
+    LD    HL,COUNTER                          ; Save character count.
+    LD    (HL),C
+    LD    HL,(PARAMS)                         ; Get filename to match.
+    LD    (SAVEFCB),HL                        ; And save.
+    CALL    STFILPOS                          ; Clear initial file position (set to 0ffffh).
+    CALL    HOMEDRV                           ; Home the drive.
+;
+;   Entry to locate the next occurence of a filename within the
+; directory. The disk is not expected to have been changed. If
+; it was, then it will be write protected.
+;
+FINDNXT:LD    C,0                             ; Write protect the disk if changed.
+    CALL    NXENTRY                           ; Get next filename entry in directory.
+    CALL    CKFILPOS                          ; Is file position = 0ffffh?
+    JP    Z,FNDNXT6                           ; Yes, exit now then.
+    LD    HL,(SAVEFCB)                        ; Set (DE) pointing to filename to match.
+    EX    DE,HL
+    LD    A,(DE)
+    CP    0E5H                                ; Empty directory entry?
+    JP    Z,FNDNXT1                           ; (* are we trying to reserect erased entries? *)
+    PUSH    DE
+    CALL    MOREFLS                           ; More files in directory?
+    POP    DE
+    JP    NC,FNDNXT6                          ; No more. Exit now.
+FNDNXT1:CALL    FCB2HL                        ; Get address of this fcb in directory.
+    LD    A,(COUNTER)                         ; Get number of bytes (characters) to check.
+    LD    C,A
+    LD    B,0                                 ; Initialize byte position counter.
+FNDNXT2:LD    A,C                             ; Are we done with the compare?
+    OR    A
+    JP    Z,FNDNXT5
+    LD    A,(DE)                              ; No, check next byte.
+    CP    '?'                                 ; Don't care about this character?
+    JP    Z,FNDNXT4
+    LD    A,B                                 ; Get bytes position in fcb.
+    CP    13                                  ; Don't care about the thirteenth byte either.
+    JP    Z,FNDNXT4
+    CP    12                                  ; Extent byte?
+    LD    A,(DE)
+    JP    Z,FNDNXT3
+    SUB    (HL)                               ; Otherwise compare characters.
+    AND    7FH
+    JP    NZ,FINDNXT                          ; Not the same, check next entry.
+    JP    FNDNXT4                             ; So far so good, keep checking.
+FNDNXT3:PUSH    BC                            ; Check the extent byte here.
+    LD    C,(HL)
+    CALL    SAMEXT
+    POP    BC
+    JP    NZ,FINDNXT                          ; Not the same, look some more.
+;
+;   So far the names compare. Bump pointers to the next byte
+; and continue until all (C) characters have been checked.
+;
+FNDNXT4:INC    DE                             ; Bump pointers.
+    INC    HL
+    INC    B
+    DEC    C                                  ; Adjust character counter.
+    JP    FNDNXT2
+FNDNXT5:LD    A,(FILEPOS)                     ; Return the position of this entry.
+    AND    03H
+    LD    (STATUS),A
+    LD    HL,FNDSTAT
+    LD    A,(HL)
+    RLA    
+    RET    NC
+    XOR    A
+    LD    (HL),A
+    RET    
+;
+;   Filename was not found. Set appropriate status.
+;
+FNDNXT6:CALL    STFILPOS                      ; Set (FILEPOS) to 0ffffh.
+    LD    A,0FFH                              ; Say not located.
+    JP    SETSTAT
+;
+;   Erase files from the directory. Only the first byte of the
+; fcb will be affected. It is set to (E5).
+;
+ERAFILE:CALL    CHKWPRT                       ; Is disk write protected?
+    LD    C,12                                ; Only compare file names.
+    CALL    FINDFST                           ; Get first file name.
+ERAFIL1:CALL    CKFILPOS                      ; Any found?
+    RET    Z                                  ; Nope, we must be done.
+    CALL    CHKROFL                           ; Is file read only?
+    CALL    FCB2HL                            ; Nope, get address of fcb and
+    LD    (HL),0E5H                           ; Set first byte to 'empty'.
+    LD    C,0                                 ; Clear the space from the bit map.
+    CALL    SETFILE
+    CALL    DIRWRITE                          ; Now write the directory sector back out.
+    CALL    FINDNXT                           ; Find the next file name.
+    JP    ERAFIL1                             ; And repeat process.
+;
+;   Look through the space allocation map (bit map) for the
+; next available block. Start searching at block number (BC-1).
+; The search procedure is to look for an empty block that is
+; before the starting block. If not empty, look at a later
+; block number. In this way, we return the closest empty block
+; on either side of the 'target' block number. This will speed
+; access on random devices. For serial devices, this should be
+; changed to look in the forward direction first and then start
+; at the front and search some more.
+;
+;   On return, (DE)= block number that is empty and (HL) =0
+; if no empry block was found.
+;
+FNDSPACE: LD    D,B                           ; Set (DE) as the block that is checked.
+    LD    E,C
+;
+;   Look before target block. Registers (BC) are used as the lower
+; pointer and (DE) as the upper pointer.
+;
+FNDSPA1:LD    A,C                             ; Is block 0 specified?
+    OR    B
+    JP    Z,FNDSPA2
+    DEC    BC                                 ; Nope, check previous block.
+    PUSH    DE
+    PUSH    BC
+    CALL    CKBITMAP
+    RRA                                       ; Is this block empty?
+    JP    NC,FNDSPA3                          ; Yes. use this.
+;
+;   Note that the above logic gets the first block that it finds
+; that is empty. Thus a file could be written 'backward' making
+; it very slow to access. This could be changed to look for the
+; first empty block and then continue until the start of this
+; empty space is located and then used that starting block.
+; This should help speed up access to some files especially on
+; a well used disk with lots of fairly small 'holes'.
+;
+    POP    BC                                 ; Nope, check some more.
+    POP    DE
+;
+;   Now look after target block.
+;
+FNDSPA2:LD    HL,(DSKSIZE)                    ; Is block (DE) within disk limits?
+    LD    A,E
+    SUB    L
+    LD    A,D
+    SBC    A,H
+    JP    NC,FNDSPA4
+    INC    DE                                 ; Yes, move on to next one.
+    PUSH    BC
+    PUSH    DE
+    LD    B,D
+    LD    C,E
+    CALL    CKBITMAP                          ; Check it.
+    RRA                                       ; Empty?
+    JP    NC,FNDSPA3
+    POP    DE                                 ; Nope, continue searching.
+    POP    BC
+    JP    FNDSPA1
+;
+;   Empty block found. Set it as used and return with (HL)
+; pointing to it (true?).
+;
+FNDSPA3:RLA                                   ; Reset byte.
+    INC    A                                  ; And set bit 0.
+    CALL    STBMAP1                           ; Update bit map.
+    POP    HL                                 ; Set return registers.
+    POP    DE
+    RET    
+;
+;   Free block was not found. If (BC) is not zero, then we have
+; not checked all of the disk space.
+;
+FNDSPA4:LD    A,C
+    OR    B
+    JP    NZ,FNDSPA1
+    LD    HL,0                                ; Set 'not found' status.
+    RET    
+;
+;   Move a complete fcb entry into the directory and write it.
+;
+FCBSET:    LD    C,0
+    LD    E,32                                ; Length of each entry.
+;
+;   Move (E) bytes from the fcb pointed to by (PARAMS) into
+; fcb in directory starting at relative byte (C). This updated
+; directory buffer is then written to the disk.
+;
+UPDATE:    PUSH    DE
+    LD    B,0                                 ; Set (BC) to relative byte position.
+    LD    HL,(PARAMS)                         ; Get address of fcb.
+    ADD    HL,BC                              ; Compute starting byte.
+    EX    DE,HL
+    CALL    FCB2HL                            ; Get address of fcb to update in directory.
+    POP    BC                                 ; Set (C) to number of bytes to change.
+    CALL    DE2HL
+UPDATE1:CALL    TRKSEC                        ; Determine the track and sector affected.
+    JP    DIRWRITE                            ; Then write this sector out.
+;
+;   Routine to change the name of all files on the disk with a
+; specified name. The fcb contains the current name as the
+; first 12 characters and the new name 16 bytes into the fcb.
+;
+CHGNAMES: CALL    CHKWPRT                     ; Check for a write protected disk.
+    LD    C,12                                ; Match first 12 bytes of fcb only.
+    CALL    FINDFST                           ; Get first name.
+    LD    HL,(PARAMS)                         ; Get address of fcb.
+    LD    A,(HL)                              ; Get user number.
+    LD    DE,16                               ; Move over to desired name.
+    ADD    HL,DE
+    LD    (HL),A                              ; Keep same user number.
+CHGNAM1:CALL    CKFILPOS                      ; Any matching file found?
+    RET    Z                                  ; No, we must be done.
+    CALL    CHKROFL                           ; Check for read only file.
+    LD    C,16                                ; Start 16 bytes into fcb.
+    LD    E,12                                ; And update the first 12 bytes of directory.
+    CALL    UPDATE
+    CALL    FINDNXT                           ; Get te next file name.
+    JP    CHGNAM1                             ; And continue.
+;
+;   Update a files attributes. The procedure is to search for
+; every file with the same name as shown in fcb (ignoring bit 7)
+; and then to update it (which includes bit 7). No other changes
+; are made.
+;
+SAVEATTR: LD    C,12                          ; Match first 12 bytes.
+    CALL    FINDFST                           ; Look for first filename.
+SAVATR1:CALL    CKFILPOS                      ; Was one found?
+    RET    Z                                  ; Nope, we must be done.
+    LD    C,0                                 ; Yes, update the first 12 bytes now.
+    LD    E,12
+    CALL    UPDATE                            ; Update filename and write directory.
+    CALL    FINDNXT                           ; And get the next file.
+    JP    SAVATR1                             ; Then continue until done.
+;
+;  Open a file (name specified in fcb).
+;
+OPENIT:    LD    C,15                         ; Compare the first 15 bytes.
+    CALL    FINDFST                           ; Get the first one in directory.
+    CALL    CKFILPOS                          ; Any at all?
+    RET    Z
+OPENIT1:CALL    SETEXT                        ; Point to extent byte within users fcb.
+    LD    A,(HL)                              ; And get it.
+    PUSH    AF                                ; Save it and address.
+    PUSH    HL
+    CALL    FCB2HL                            ; Point to fcb in directory.
+    EX    DE,HL
+    LD    HL,(PARAMS)                         ; This is the users copy.
+    LD    C,32                                ; Move it into users space.
+    PUSH    DE
+    CALL    DE2HL
+    CALL    SETS2B7                           ; Set bit 7 in 's2' byte (unmodified).
+    POP    DE                                 ; Now get the extent byte from this fcb.
+    LD    HL,12
+    ADD    HL,DE
+    LD    C,(HL)                              ; Into (C).
+    LD    HL,15                               ; Now get the record count byte into (B).
+    ADD    HL,DE
+    LD    B,(HL)
+    POP    HL                                 ; Keep the same extent as the user had originally.
+    POP    AF
+    LD    (HL),A
+    LD    A,C                                 ; Is it the same as in the directory fcb?
+    CP    (HL)
+    LD    A,B                                 ; If yes, then use the same record count.
+    JP    Z,OPENIT2
+    LD    A,0                                 ; If the user specified an extent greater than
+    JP    C,OPENIT2                           ; The one in the directory, then set record count to 0.
+    LD    A,128                               ; Otherwise set to maximum.
+OPENIT2:LD    HL,(PARAMS)                     ; Set record count in users fcb to (A).
+    LD    DE,15
+    ADD    HL,DE                              ; Compute relative position.
+    LD    (HL),A                              ; And set the record count.
+    RET    
+;
+;   Move two bytes from (DE) to (HL) if (and only if) (HL)
+; point to a zero value (16 bit).
+;   Return with zero flag set it (DE) was moved. Registers (DE)
+; and (HL) are not changed. However (A) is.
+;
+MOVEWORD: LD    A,(HL)                        ; Check for a zero word.
+    INC    HL
+    OR    (HL)                                ; Both bytes zero?
+    DEC    HL
+    RET    NZ                                 ; Nope, just return.
+    LD    A,(DE)                              ; Yes, move two bytes from (DE) into
+    LD    (HL),A                              ; This zero space.
+    INC    DE
+    INC    HL
+    LD    A,(DE)
+    LD    (HL),A
+    DEC    DE                                 ; Don't disturb these registers.
+    DEC    HL
+    RET    
+;
+;   Get here to close a file specified by (fcb).
+;
+CLOSEIT:XOR    A                              ; Clear status and file position bytes.
+    LD    (STATUS),A
+    LD    (FILEPOS),A
+    LD    (FILEPOS+1),A
+    CALL    GETWPRT                           ; Get write protect bit for this drive.
+    RET    NZ                                 ; Just return if it is set.
+    CALL    GETS2                             ; Else get the 's2' byte.
+    AND    80H                                ; And look at bit 7 (file unmodified?).
+    RET    NZ                                 ; Just return if set.
+    LD    C,15                                ; Else look up this file in directory.
+    CALL    FINDFST
+    CALL    CKFILPOS                          ; Was it found?
+    RET    Z                                  ; Just return if not.
+    LD    BC,16                               ; Set (HL) pointing to records used section.
+    CALL    FCB2HL
+    ADD    HL,BC
+    EX    DE,HL
+    LD    HL,(PARAMS)                         ; Do the same for users specified fcb.
+    ADD    HL,BC
+    LD    C,16                                ; This many bytes are present in this extent.
+CLOSEIT1: LD    A,(BIGDISK)                   ; 8 or 16 bit record numbers?
+    OR    A
+    JP    Z,CLOSEIT4
+    LD    A,(HL)                              ; Just 8 bit. Get one from users fcb.
+    OR    A
+    LD    A,(DE)                              ; Now get one from directory fcb.
+    JP    NZ,CLOSEIT2
+    LD    (HL),A                              ; Users byte was zero. Update from directory.
+CLOSEIT2: OR    A
+    JP    NZ,CLOSEIT3
+    LD    A,(HL)                              ; Directories byte was zero, update from users fcb.
+    LD    (DE),A
+CLOSEIT3: CP    (HL)                          ; If neither one of these bytes were zero,
+    JP    NZ,CLOSEIT7                         ; Then close error if they are not the same.
+    JP    CLOSEIT5                            ; Ok so far, get to next byte in fcbs.
+CLOSEIT4: CALL    MOVEWORD                    ; Update users fcb if it is zero.
+    EX    DE,HL
+    CALL    MOVEWORD                          ; Update directories fcb if it is zero.
+    EX    DE,HL
+    LD    A,(DE)                              ; If these two values are no different,
+    CP    (HL)                                ; Then a close error occured.
+    JP    NZ,CLOSEIT7
+    INC    DE                                 ; Check second byte.
+    INC    HL
+    LD    A,(DE)
+    CP    (HL)
+    JP    NZ,CLOSEIT7
+    DEC    C                                  ; Remember 16 bit values.
+CLOSEIT5: INC    DE                           ; Bump to next item in table.
+    INC    HL
+    DEC    C                                  ; There are 16 entries only.
+    JP    NZ,CLOSEIT1                         ; Continue if more to do.
+    LD    BC,0FFECH                           ; Backup 20 places (extent byte).
+    ADD    HL,BC
+    EX    DE,HL
+    ADD    HL,BC
+    LD    A,(DE)
+    CP    (HL)                                ; Directory's extent already greater than the
+    JP    C,CLOSEIT6                          ; Users extent?
+    LD    (HL),A                              ; No, update directory extent.
+    LD    BC,3                                ; And update the record count byte in
+    ADD    HL,BC                              ; Directories fcb.
+    EX    DE,HL
+    ADD    HL,BC
+    LD    A,(HL)                              ; Get from user.
+    LD    (DE),A                              ; And put in directory.
+CLOSEIT6: LD    A,0FFH                        ; Set 'was open and is now closed' byte.
+    LD    (CLOSEFLG),A
+    JP    UPDATE1                             ; Update the directory now.
+CLOSEIT7: LD    HL,STATUS                     ; Set return status and then return.
+    DEC    (HL)
+    RET    
+;
+;   Routine to get the next empty space in the directory. It
+; will then be cleared for use.
+;
+GETEMPTY: CALL    CHKWPRT                     ; Make sure disk is not write protected.
+    LD    HL,(PARAMS)                         ; Save current parameters (fcb).
+    PUSH    HL
+    LD    HL,EMPTYFCB                         ; Use special one for empty space.
+    LD    (PARAMS),HL
+    LD    C,1                                 ; Search for first empty spot in directory.
+    CALL    FINDFST                           ; (* only check first byte *)
+    CALL    CKFILPOS                          ; None?
+    POP    HL
+    LD    (PARAMS),HL                         ; Restore original fcb address.
+    RET    Z                                  ; Return if no more space.
+    EX    DE,HL
+    LD    HL,15                               ; Point to number of records for this file.
+    ADD    HL,DE
+    LD    C,17                                ; And clear all of this space.
+    XOR    A
+GETMT1:    LD    (HL),A
+    INC    HL
+    DEC    C
+    JP    NZ,GETMT1
+    LD    HL,13                               ; Clear the 's1' byte also.
+    ADD    HL,DE
+    LD    (HL),A
+    CALL    CHKNMBR                           ; Keep (SCRATCH1) within bounds.
+    CALL    FCBSET                            ; Write out this fcb entry to directory.
+    JP    SETS2B7                             ; Set 's2' byte bit 7 (unmodified at present).
+;
+;   Routine to close the current extent and open the next one
+; for reading.
+;
+GETNEXT:XOR    A
+    LD    (CLOSEFLG),A                        ; Clear close flag.
+    CALL    CLOSEIT                           ; Close this extent.
+    CALL    CKFILPOS
+    RET    Z                                  ; Not there???
+    LD    HL,(PARAMS)                         ; Get extent byte.
+    LD    BC,12
+    ADD    HL,BC
+    LD    A,(HL)                              ; And increment it.
+    INC    A
+    AND    1FH                                ; Keep within range 0-31.
+    LD    (HL),A
+    JP    Z,GTNEXT1                           ; Overflow?
+    LD    B,A                                 ; Mask extent byte.
+    LD    A,(EXTMASK)
+    AND    B
+    LD    HL,CLOSEFLG                         ; Check close flag (0ffh is ok).
+    AND    (HL)
+    JP    Z,GTNEXT2                           ; If zero, we must read in next extent.
+    JP    GTNEXT3                             ; Else, it is already in memory.
+GTNEXT1:LD    BC,2                            ; Point to the 's2' byte.
+    ADD    HL,BC
+    INC    (HL)                               ; And bump it.
+    LD    A,(HL)                              ; Too many extents?
+    AND    0FH
+    JP    Z,GTNEXT5                           ; Yes, set error code.
+;
+;   Get here to open the next extent.
+;
+GTNEXT2:LD    C,15                            ; Set to check first 15 bytes of fcb.
+    CALL    FINDFST                           ; Find the first one.
+    CALL    CKFILPOS                          ; None available?
+    JP    NZ,GTNEXT3
+    LD    A,(RDWRTFLG)                        ; No extent present. Can we open an empty one?
+    INC    A                                  ; 0ffh means reading (so not possible).
+    JP    Z,GTNEXT5                           ; Or an error.
+    CALL    GETEMPTY                          ; We are writing, get an empty entry.
+    CALL    CKFILPOS                          ; None?
+    JP    Z,GTNEXT5                           ; Error if true.
+    JP    GTNEXT4                             ; Else we are almost done.
+GTNEXT3:CALL    OPENIT1                       ; Open this extent.
+GTNEXT4:CALL    STRDATA                       ; Move in updated data (rec #, extent #, etc.)
+    XOR    A                                  ; Clear status and return.
+    JP    SETSTAT
+;
+;   Error in extending the file. Too many extents were needed
+; or not enough space on the disk.
+;
+GTNEXT5:CALL    IOERR1                        ; Set error code, clear bit 7 of 's2'
+    JP    SETS2B7                             ; So this is not written on a close.
+;
+;   Read a sequential file.
+;
+RDSEQ:    LD    A,1                           ; Set sequential access mode.
+    LD    (MODE),A
+RDSEQ1:    LD    A,0FFH                       ; Don't allow reading unwritten space.
+    LD    (RDWRTFLG),A
+    CALL    STRDATA                           ; Put rec# and ext# into fcb.
+    LD    A,(SAVNREC)                         ; Get next record to read.
+    LD    HL,SAVNXT                           ; Get number of records in extent.
+    CP    (HL)                                ; Within this extent?
+    JP    C,RDSEQ2
+    CP    128                                 ; No. Is this extent fully used?
+    JP    NZ,RDSEQ3                           ; No. End-of-file.
+    CALL    GETNEXT                           ; Yes, open the next one.
+    XOR    A                                  ; Reset next record to read.
+    LD    (SAVNREC),A
+    LD    A,(STATUS)                          ; Check on open, successful?
+    OR    A
+    JP    NZ,RDSEQ3                           ; No, error.
+RDSEQ2:    CALL    COMBLK                     ; Ok. compute block number to read.
+    CALL    CHKBLK                            ; Check it. Within bounds?
+    JP    Z,RDSEQ3                            ; No, error.
+    CALL    LOGICAL                           ; Convert (BLKNMBR) to logical sector (128 byte).
+    CALL    TRKSEC1                           ; Set the track and sector for this block #.
+    CALL    DOREAD                            ; And read it.
+    JP    SETNREC                             ; And set the next record to be accessed.
+;
+;   Read error occured. Set status and return.
+;
+RDSEQ3:    JP    IOERR1
+;
+;   Write the next sequential record.
+;
+WTSEQ:    LD    A,1                           ; Set sequential access mode.
+    LD    (MODE),A
+WTSEQ1:    LD    A,0                          ; Allow an addition empty extent to be opened.
+    LD    (RDWRTFLG),A
+    CALL    CHKWPRT                           ; Check write protect status.
+    LD    HL,(PARAMS)
+    CALL    CKROF1                            ; Check for read only file, (HL) already set to fcb.
+    CALL    STRDATA                           ; Put updated data into fcb.
+    LD    A,(SAVNREC)                         ; Get record number to write.
+    CP    128                                 ; Within range?
+    JP    NC,IOERR1                           ; No, error(?).
+    CALL    COMBLK                            ; Compute block number.
+    CALL    CHKBLK                            ; Check number.
+    LD    C,0                                 ; Is there one to write to?
+    JP    NZ,WTSEQ6                           ; Yes, go do it.
+    CALL    GETBLOCK                          ; Get next block number within fcb to use.
+    LD    (RELBLOCK),A                        ; And save.
+    LD    BC,0                                ; Start looking for space from the start
+    OR    A                                   ; If none allocated as yet.
+    JP    Z,WTSEQ2
+    LD    C,A                                 ; Extract previous block number from fcb
+    DEC    BC                                 ; So we can be closest to it.
+    CALL    EXTBLK
+    LD    B,H
+    LD    C,L
+WTSEQ2:    CALL    FNDSPACE                   ; Find the next empty block nearest number (BC).
+    LD    A,L                                 ; Check for a zero number.
+    OR    H
+    JP    NZ,WTSEQ3
+    LD    A,2                                 ; No more space?
+    JP    SETSTAT
+WTSEQ3:    LD    (BLKNMBR),HL                 ; Save block number to access.
+    EX    DE,HL                               ; Put block number into (DE).
+    LD    HL,(PARAMS)                         ; Now we must update the fcb for this
+    LD    BC,16                               ; Newly allocated block.
+    ADD    HL,BC
+    LD    A,(BIGDISK)                         ; 8 or 16 bit block numbers?
+    OR    A
+    LD    A,(RELBLOCK)                        ; (* update this entry *)
+    JP    Z,WTSEQ4                            ; Zero means 16 bit ones.
+    CALL    ADDA2HL                           ; (HL)=(HL)+(A)
+    LD    (HL),E                              ; Store new block number.
+    JP    WTSEQ5
+WTSEQ4:    LD    C,A                          ; Compute spot in this 16 bit table.
+    LD    B,0
+    ADD    HL,BC
+    ADD    HL,BC
+    LD    (HL),E                              ; Stuff block number (DE) there.
+    INC    HL
+    LD    (HL),D
+WTSEQ5:    LD    C,2                          ; Set (C) to indicate writing to un-used disk space.
+WTSEQ6:    LD    A,(STATUS)                   ; Are we ok so far?
+    OR    A
+    RET    NZ
+    PUSH    BC                                ; Yes, save write flag for bios (register C).
+    CALL    LOGICAL                           ; Convert (BLKNMBR) over to loical sectors.
+    LD    A,(MODE)                            ; Get access mode flag (1=sequential,
+    DEC    A                                  ; 0=random, 2=special?).
+    DEC    A
+    JP    NZ,WTSEQ9
+;
+;   Special random i/o from function #40. Maybe for M/PM, but the
+; current block, if it has not been written to, will be zeroed
+; out and then written (reason?).
+;
+    POP    BC
+    PUSH    BC
+    LD    A,C                                 ; Get write status flag (2=writing unused space).
+    DEC    A
+    DEC    A
+    JP    NZ,WTSEQ9
+    PUSH    HL
+    LD    HL,(DIRBUF)                         ; Zero out the directory buffer.
+    LD    D,A                                 ; Note that (A) is zero here.
+WTSEQ7:    LD    (HL),A
+    INC    HL
+    INC    D                                  ; Do 128 bytes.
+    JP    P,WTSEQ7
+    CALL    DIRDMA                            ; Tell the bios the dma address for directory access.
+    LD    HL,(LOGSECT)                        ; Get sector that starts current block.
+    LD    C,2                                 ; Set 'writing to unused space' flag.
+WTSEQ8:    LD    (BLKNMBR),HL                 ; Save sector to write.
+    PUSH    BC
+    CALL    TRKSEC1                           ; Determine its track and sector numbers.
+    POP    BC
+    CALL    DOWRITE                           ; Now write out 128 bytes of zeros.
+    LD    HL,(BLKNMBR)                        ; Get sector number.
+    LD    C,0                                 ; Set normal write flag.
+    LD    A,(BLKMASK)                         ; Determine if we have written the entire
+    LD    B,A                                 ; Physical block.
+    AND    L
+    CP    B
+    INC    HL                                 ; Prepare for the next one.
+    JP    NZ,WTSEQ8                           ; Continue until (BLKMASK+1) sectors written.
+    POP    HL                                 ; Reset next sector number.
+    LD    (BLKNMBR),HL
+    CALL    DEFDMA                            ; And reset dma address.
+;
+;   Normal disk write. Set the desired track and sector then
+; do the actual write.
+;
+WTSEQ9:    CALL    TRKSEC1                    ; Determine track and sector for this write.
+    POP    BC                                 ; Get write status flag.
+    PUSH    BC
+    CALL    DOWRITE                           ; And write this out.
+    POP    BC
+    LD    A,(SAVNREC)                         ; Get number of records in file.
+    LD    HL,SAVNXT                           ; Get last record written.
+    CP    (HL)
+    JP    C,WTSEQ10
+    LD    (HL),A                              ; We have to update record count.
+    INC    (HL)
+    LD    C,2
+;
+;*   This area has been patched to correct disk update problem
+;* when using blocking and de-blocking in the BIOS.
+;
+WTSEQ10:NOP                                   ; Was 'dcr c'
+    NOP                                       ; Was 'dcr c'
+    LD    HL,0                                ; Was 'jnz wtseq99'
+;
+; *   End of patch.
+;
+    PUSH    AF
+    CALL    GETS2                             ; Set 'extent written to' flag.
+    AND    7FH                                ; (* clear bit 7 *)
+    LD    (HL),A
+    POP    AF                                 ; Get record count for this extent.
+WTSEQ99:CP    127                             ; Is it full?
+    JP    NZ,WTSEQ12
+    LD    A,(MODE)                            ; Yes, are we in sequential mode?
+    CP    1
+    JP    NZ,WTSEQ12
+    CALL    SETNREC                           ; Yes, set next record number.
+    CALL    GETNEXT                           ; And get next empty space in directory.
+    LD    HL,STATUS                           ; Ok?
+    LD    A,(HL)
+    OR    A
+    JP    NZ,WTSEQ11
+    DEC    A                                  ; Yes, set record count to -1.
+    LD    (SAVNREC),A
+WTSEQ11:LD    (HL),0                          ; Clear status.
+WTSEQ12:JP    SETNREC                         ; Set next record to access.
+;
+;   For random i/o, set the fcb for the desired record number
+; based on the 'r0,r1,r2' bytes. These bytes in the fcb are
+; used as follows:
+;
+;       fcb+35            fcb+34            fcb+33
+;  |     'r-2'      |      'r-1'      |      'r-0'     |
+;  |7             0 | 7             0 | 7             0|
+;  |0 0 0 0 0 0 0 0 | 0 0 0 0 0 0 0 0 | 0 0 0 0 0 0 0 0|
+;  |    overflow   | | extra |  extent   |   record #  |
+;  | ______________| |_extent|__number___|_____________|
+;                     also 's2'
+;
+;   On entry, register (C) contains 0ffh if this is a read
+; and thus we can not access unwritten disk space. Otherwise,
+; another extent will be opened (for writing) if required.
+;
+POSITION: XOR    A                            ; Set random i/o flag.
+    LD    (MODE),A
+;
+;   Special entry (function #40). M/PM ?
+;
+POSITN1:PUSH    BC                            ; Save read/write flag.
+    LD    HL,(PARAMS)                         ; Get address of fcb.
+    EX    DE,HL
+    LD    HL,33                               ; Now get byte 'r0'.
+    ADD    HL,DE
+    LD    A,(HL)
+    AND    7FH                                ; Keep bits 0-6 for the record number to access.
+    PUSH    AF
+    LD    A,(HL)                              ; Now get bit 7 of 'r0' and bits 0-3 of 'r1'.
+    RLA    
+    INC    HL
+    LD    A,(HL)
+    RLA    
+    AND    1FH                                ; And save this in bits 0-4 of (C).
+    LD    C,A                                 ; This is the extent byte.
+    LD    A,(HL)                              ; Now get the extra extent byte.
+    RRA    
+    RRA    
+    RRA    
+    RRA    
+    AND    0FH
+    LD    B,A                                 ; And save it in (B).
+    POP    AF                                 ; Get record number back to (A).
+    INC    HL                                 ; Check overflow byte 'r2'.
+    LD    L,(HL)
+    INC    L
+    DEC    L
+    LD    L,6                                 ; Prepare for error.
+    JP    NZ,POSITN5                          ; Out of disk space error.
+    LD    HL,32                               ; Store record number into fcb.
+    ADD    HL,DE
+    LD    (HL),A
+    LD    HL,12                               ; And now check the extent byte.
+    ADD    HL,DE
+    LD    A,C
+    SUB    (HL)                               ; Same extent as before?
+    JP    NZ,POSITN2
+    LD    HL,14                               ; Yes, check extra extent byte 's2' also.
+    ADD    HL,DE
+    LD    A,B
+    SUB    (HL)
+    AND    7FH
+    JP    Z,POSITN3                           ; Same, we are almost done then.
+;
+;  Get here when another extent is required.
+;
+POSITN2:PUSH    BC
+    PUSH    DE
+    CALL    CLOSEIT                           ; Close current extent.
+    POP    DE
+    POP    BC
+    LD    L,3                                 ; Prepare for error.
+    LD    A,(STATUS)
+    INC    A
+    JP    Z,POSITN4                           ; Close error.
+    LD    HL,12                               ; Put desired extent into fcb now.
+    ADD    HL,DE
+    LD    (HL),C
+    LD    HL,14                               ; And store extra extent byte 's2'.
+    ADD    HL,DE
+    LD    (HL),B
+    CALL    OPENIT                            ; Try and get this extent.
+    LD    A,(STATUS)                          ; Was it there?
+    INC    A
+    JP    NZ,POSITN3
+    POP    BC                                 ; No. can we create a new one (writing?).
+    PUSH    BC
+    LD    L,4                                 ; Prepare for error.
+    INC    C
+    JP    Z,POSITN4                           ; Nope, reading unwritten space error.
+    CALL    GETEMPTY                          ; Yes we can, try to find space.
+    LD    L,5                                 ; Prepare for error.
+    LD    A,(STATUS)
+    INC    A
+    JP    Z,POSITN4                           ; Out of space?
+;
+;   Normal return location. Clear error code and return.
+;
+POSITN3:POP    BC                             ; Restore stack.
+    XOR    A                                  ; And clear error code byte.
+    JP    SETSTAT
+;
+;   Error. Set the 's2' byte to indicate this (why?).
+;
+POSITN4:PUSH    HL
+    CALL    GETS2
+    LD    (HL),0C0H
+    POP    HL
+;
+;   Return with error code (presently in L).
+;
+POSITN5:POP    BC
+    LD    A,L                                 ; Get error code.
+    LD    (STATUS),A
+    JP    SETS2B7
+;
+;   Read a random record.
+;
+READRAN:LD    C,0FFH                          ; Set 'read' status.
+    CALL    POSITION                          ; Position the file to proper record.
+    CALL    Z,RDSEQ1                          ; And read it as usual (if no errors).
+    RET    
+;
+;   Write to a random record.
+;
+WRITERAN: LD    C,0                           ; Set 'writing' flag.
+    CALL    POSITION                          ; Position the file to proper record.
+    CALL    Z,WTSEQ1                          ; And write as usual (if no errors).
+    RET    
+;
+;   Compute the random record number. Enter with (HL) pointing
+; to a fcb an (DE) contains a relative location of a record
+; number. On exit, (C) contains the 'r0' byte, (B) the 'r1'
+; byte, and (A) the 'r2' byte.
+;
+;   On return, the zero flag is set if the record is within
+; bounds. Otherwise, an overflow occured.
+;
+COMPRAND: EX    DE,HL                         ; Save fcb pointer in (DE).
+    ADD    HL,DE                              ; Compute relative position of record #.
+    LD    C,(HL)                              ; Get record number into (BC).
+    LD    B,0
+    LD    HL,12                               ; Now get extent.
+    ADD    HL,DE
+    LD    A,(HL)                              ; Compute (BC)=(record #)+(extent)*128.
+    RRCA                                      ; Move lower bit into bit 7.
+    AND    80H                                ; And ignore all other bits.
+    ADD    A,C                                ; Add to our record number.
+    LD    C,A
+    LD    A,0                                 ; Take care of any carry.
+    ADC    A,B
+    LD    B,A
+    LD    A,(HL)                              ; Now get the upper bits of extent into
+    RRCA                                      ; Bit positions 0-3.
+    AND    0FH                                ; And ignore all others.
+    ADD    A,B                                ; Add this in to 'r1' byte.
+    LD    B,A
+    LD    HL,14                               ; Get the 's2' byte (extra extent).
+    ADD    HL,DE
+    LD    A,(HL)
+    ADD    A,A                                ; And shift it left 4 bits (bits 4-7).
+    ADD    A,A
+    ADD    A,A
+    ADD    A,A
+    PUSH    AF                                ; Save carry flag (bit 0 of flag byte).
+    ADD    A,B                                ; Now add extra extent into 'r1'.
+    LD    B,A
+    PUSH    AF                                ; And save carry (overflow byte 'r2').
+    POP    HL                                 ; Bit 0 of (L) is the overflow indicator.
+    LD    A,L
+    POP    HL                                 ; And same for first carry flag.
+    OR    L                                   ; Either one of these set?
+    AND    01H                                ; Only check the carry flags.
+    RET    
+;
+;   Routine to setup the fcb (bytes 'r0', 'r1', 'r2') to
+; reflect the last record used for a random (or other) file.
+; This reads the directory and looks at all extents computing
+; the largerst record number for each and keeping the maximum
+; value only. Then 'r0', 'r1', and 'r2' will reflect this
+; maximum record number. This is used to compute the space used
+; by a random file.
+;
+RANSIZE:LD    C,12                            ; Look thru directory for first entry with
+    CALL    FINDFST                           ; This name.
+    LD    HL,(PARAMS)                         ; Zero out the 'r0, r1, r2' bytes.
+    LD    DE,33
+    ADD    HL,DE
+    PUSH    HL
+    LD    (HL),D                              ; Note that (D)=0.
+    INC    HL
+    LD    (HL),D
+    INC    HL
+    LD    (HL),D
+RANSIZ1:CALL    CKFILPOS                      ; Is there an extent to process?
+    JP    Z,RANSIZ3                           ; No, we are done.
+    CALL    FCB2HL                            ; Set (HL) pointing to proper fcb in dir.
+    LD    DE,15                               ; Point to last record in extent.
+    CALL    COMPRAND                          ; And compute random parameters.
+    POP    HL
+    PUSH    HL                                ; Now check these values against those
+    LD    E,A                                 ; Already in fcb.
+    LD    A,C                                 ; The carry flag will be set if those
+    SUB    (HL)                               ; In the fcb represent a larger size than
+    INC    HL                                 ; This extent does.
+    LD    A,B
+    SBC    A,(HL)
+    INC    HL
+    LD    A,E
+    SBC    A,(HL)
+    JP    C,RANSIZ2
+    LD    (HL),E                              ; We found a larger (in size) extent.
+    DEC    HL                                 ; Stuff these values into fcb.
+    LD    (HL),B
+    DEC    HL
+    LD    (HL),C
+RANSIZ2:CALL    FINDNXT                       ; Now get the next extent.
+    JP    RANSIZ1                             ; Continue til all done.
+RANSIZ3:POP    HL                             ; We are done, restore the stack and
+    RET                                       ; Return.
+;
+;   Function to return the random record position of a given
+; file which has been read in sequential mode up to now.
+;
+SETRAN:    LD    HL,(PARAMS)                  ; Point to fcb.
+    LD    DE,32                               ; And to last used record.
+    CALL    COMPRAND                          ; Compute random position.
+    LD    HL,33                               ; Now stuff these values into fcb.
+    ADD    HL,DE
+    LD    (HL),C                              ; Move 'r0'.
+    INC    HL
+    LD    (HL),B                              ; And 'r1'.
+    INC    HL
+    LD    (HL),A                              ; And lastly 'r2'.
+    RET    
+;
+;   This routine select the drive specified in (ACTIVE) and
+; update the login vector and bitmap table if this drive was
+; not already active.
+;
+LOGINDRV: LD    HL,(LOGIN)                    ; Get the login vector.
+    LD    A,(ACTIVE)                          ; Get the default drive.
+    LD    C,A
+    CALL    SHIFTR                            ; Position active bit for this drive
+    PUSH    HL                                ; Into bit 0.
+    EX    DE,HL
+    CALL    SELECT                            ; Select this drive.
+    POP    HL
+    CALL    Z,SLCTERR                         ; Valid drive?
+    LD    A,L                                 ; Is this a newly activated drive?
+    RRA    
+    RET    C
+    LD    HL,(LOGIN)                          ; Yes, update the login vector.
+    LD    C,L
+    LD    B,H
+    CALL    SETBIT
+    LD    (LOGIN),HL                          ; And save.
+    JP    BITMAP                              ; Now update the bitmap.
+;
+;   Function to set the active disk number.
+;
+SETDSK:    LD    A,(EPARAM)                   ; Get parameter passed and see if this
+    LD    HL,ACTIVE                           ; Represents a change in drives.
+    CP    (HL)
+    RET    Z
+    LD    (HL),A                              ; Yes it does, log it in.
+    JP    LOGINDRV
+;
+;   This is the 'auto disk select' routine. The firsst byte
+; of the fcb is examined for a drive specification. If non
+; zero then the drive will be selected and loged in.
+;
+AUTOSEL:LD    A,0FFH                          ; Say 'auto-select activated'.
+    LD    (AUTO),A
+    LD    HL,(PARAMS)                         ; Get drive specified.
+    LD    A,(HL)
+    AND    1FH                                ; Look at lower 5 bits.
+    DEC    A                                  ; Adjust for (1=A, 2=B) etc.
+    LD    (EPARAM),A                          ; And save for the select routine.
+    CP    1EH                                 ; Check for 'no change' condition.
+    JP    NC,AUTOSL1                          ; Yes, don't change.
+    LD    A,(ACTIVE)                          ; We must change, save currently active
+    LD    (OLDDRV),A                          ; Drive.
+    LD    A,(HL)                              ; And save first byte of fcb also.
+    LD    (AUTOFLAG),A                        ; This must be non-zero.
+    AND    0E0H                               ; Whats this for (bits 6,7 are used for
+    LD    (HL),A                              ; Something)?
+    CALL    SETDSK                            ; Select and log in this drive.
+AUTOSL1:LD    A,(USERNO)                      ; Move user number into fcb.
+    LD    HL,(PARAMS)                         ; (* upper half of first byte *)
+    OR    (HL)
+    LD    (HL),A
+    RET                                       ; And return (all done).
+;
+;   Function to return the current cp/m version number.
+;
+GETVER:    LD    A,022H                       ; Version 2.2
+    JP    SETSTAT
+;
+;   Function to reset the disk system.
+;
+RSTDSK:    LD    HL,0                         ; Clear write protect status and log
+    LD    (WRTPRT),HL                         ; In vector.
+    LD    (LOGIN),HL
+    XOR    A                                  ; Select drive 'A'.
+    LD    (ACTIVE),A
+    LD    HL,TBUFF                            ; Setup default dma address.
+    LD    (USERDMA),HL
+    CALL    DEFDMA
+    JP    LOGINDRV                            ; Now log in drive 'A'.
+;
+;   Function to open a specified file.
+;
+OPENFIL:CALL    CLEARS2                       ; Clear 's2' byte.
+    CALL    AUTOSEL                           ; Select proper disk.
+    JP    OPENIT                              ; And open the file.
+;
+;   Function to close a specified file.
+;
+CLOSEFIL: CALL    AUTOSEL                     ; Select proper disk.
+    JP    CLOSEIT                             ; And close the file.
+;
+;   Function to return the first occurence of a specified file
+; name. If the first byte of the fcb is '?' then the name will
+; not be checked (get the first entry no matter what).
+;
+GETFST:    LD    C,0                          ; Prepare for special search.
+    EX    DE,HL
+    LD    A,(HL)                              ; Is first byte a '?'?
+    CP    '?'
+    JP    Z,GETFST1                           ; Yes, just get very first entry (zero length match).
+    CALL    SETEXT                            ; Get the extension byte from fcb.
+    LD    A,(HL)                              ; Is it '?'? if yes, then we want
+    CP    '?'                                 ; An entry with a specific 's2' byte.
+    CALL    NZ,CLEARS2                        ; Otherwise, look for a zero 's2' byte.
+    CALL    AUTOSEL                           ; Select proper drive.
+    LD    C,15                                ; Compare bytes 0-14 in fcb (12&13 excluded).
+GETFST1:CALL    FINDFST                       ; Find an entry and then move it into
+    JP    MOVEDIR                             ; The users dma space.
+;
+;   Function to return the next occurence of a file name.
+;
+GETNXT:    LD    HL,(SAVEFCB)                 ; Restore pointers. note that no
+    LD    (PARAMS),HL                         ; Other dbos calls are allowed.
+    CALL    AUTOSEL                           ; No error will be returned, but the
+    CALL    FINDNXT                           ; Results will be wrong.
+    JP    MOVEDIR
+;
+;   Function to delete a file by name.
+;
+DELFILE:CALL    AUTOSEL                       ; Select proper drive.
+    CALL    ERAFILE                           ; Erase the file.
+    JP    STSTATUS                            ; Set status and return.
+;
+;   Function to execute a sequential read of the specified
+; record number.
+;
+READSEQ:CALL    AUTOSEL                       ; Select proper drive then read.
+    JP    RDSEQ
+;
+;   Function to write the net sequential record.
+;
+WRTSEQ:    CALL    AUTOSEL                    ; Select proper drive then write.
+    JP    WTSEQ
+;
+;   Create a file function.
+;
+FCREATE:CALL    CLEARS2                       ; Clear the 's2' byte on all creates.
+    CALL    AUTOSEL                           ; Select proper drive and get the next
+    JP    GETEMPTY                            ; Empty directory space.
+;
+;   Function to rename a file.
+;
+RENFILE:CALL    AUTOSEL                       ; Select proper drive and then switch
+    CALL    CHGNAMES                          ; File names.
+    JP    STSTATUS
+;
+;   Function to return the login vector.
+;
+GETLOG:    LD    HL,(LOGIN)
+    JP    GETPRM1
+;
+;   Function to return the current disk assignment.
+;
+GETCRNT:LD    A,(ACTIVE)
+    JP    SETSTAT
+;
+;   Function to set the dma address.
+;
+PUTDMA:    EX    DE,HL
+    LD    (USERDMA),HL                        ; Save in our space and then get to
+    JP    DEFDMA                              ; The bios with this also.
+;
+;   Function to return the allocation vector.
+;
+GETALOC:LD    HL,(ALOCVECT)
+    JP    GETPRM1
+;
+;   Function to return the read-only status vector.
+;
+GETROV:    LD    HL,(WRTPRT)
+    JP    GETPRM1
+;
+;   Function to set the file attributes (read-only, system).
+;
+SETATTR:CALL    AUTOSEL                       ; Select proper drive then save attributes.
+    CALL    SAVEATTR
+    JP    STSTATUS
+;
+;   Function to return the address of the disk parameter block
+; for the current drive.
+;
+GETPARM:LD    HL,(DISKPB)
+GETPRM1:LD    (STATUS),HL
+    RET    
+;
+;   Function to get or set the user number. If (E) was (FF)
+; then this is a request to return the current user number.
+; Else set the user number from (E).
+;
+GETUSER:LD    A,(EPARAM)                      ; Get parameter.
+    CP    0FFH                                ; Get user number?
+    JP    NZ,SETUSER
+    LD    A,(USERNO)                          ; Yes, just do it.
+    JP    SETSTAT
+SETUSER:AND    1FH                            ; No, we should set it instead. keep low
+    LD    (USERNO),A                          ; Bits (0-4) only.
+    RET    
+;
+;   Function to read a random record from a file.
+;
+RDRANDOM: CALL    AUTOSEL                     ; Select proper drive and read.
+    JP    READRAN
+;
+;   Function to compute the file size for random files.
+;
+WTRANDOM: CALL    AUTOSEL                     ; Select proper drive and write.
+    JP    WRITERAN
+;
+;   Function to compute the size of a random file.
+;
+FILESIZE: CALL    AUTOSEL                     ; Select proper drive and check file length
+    JP    RANSIZE
+;
+;   Function #37. This allows a program to log off any drives.
+; On entry, set (DE) to contain a word with bits set for those
+; drives that are to be logged off. The log-in vector and the
+; write protect vector will be updated. This must be a M/PM
+; special function.
+;
+LOGOFF:    LD    HL,(PARAMS)                  ; Get drives to log off.
+    LD    A,L                                 ; For each bit that is set, we want
+    CPL                                       ; To clear that bit in (LOGIN)
+    LD    E,A                                 ; And (WRTPRT).
+    LD    A,H
+    CPL    
+    LD    HL,(LOGIN)                          ; Reset the login vector.
+    AND    H
+    LD    D,A
+    LD    A,L
+    AND    E
+    LD    E,A
+    LD    HL,(WRTPRT)
+    EX    DE,HL
+    LD    (LOGIN),HL                          ; And save.
+    LD    A,L                                 ; Now do the write protect vector.
+    AND    E
+    LD    L,A
+    LD    A,H
+    AND    D
+    LD    H,A
+    LD    (WRTPRT),HL                         ; And save. all done.
+    RET    
+;
+;   Get here to return to the user.
+;
+GOBACK:    LD    A,(AUTO)                     ; Was auto select activated?
+    OR    A
+    JP    Z,GOBACK1
+    LD    HL,(PARAMS)                         ; Yes, but was a change made?
+    LD    (HL),0                              ; (* reset first byte of fcb *)
+    LD    A,(AUTOFLAG)
+    OR    A
+    JP    Z,GOBACK1
+    LD    (HL),A                              ; Yes, reset first byte properly.
+    LD    A,(OLDDRV)                          ; And get the old drive and select it.
+    LD    (EPARAM),A
+    CALL    SETDSK
+GOBACK1:LD    HL,(USRSTACK)                   ; Reset the users stack pointer.
+    LD    SP,HL
+    LD    HL,(STATUS)                         ; Get return status.
+    LD    A,L                                 ; Force version 1.4 compatability.
+    LD    B,H
+    RET                                       ; And go back to user.
+;
+;   Function #40. This is a special entry to do random i/o.
+; For the case where we are writing to unused disk space, this
+; space will be zeroed out first. This must be a M/PM special
+; purpose function, because why would any normal program even
+; care about the previous contents of a sector about to be
+; written over.
+;
+WTSPECL:CALL    AUTOSEL                       ; Select proper drive.
+    LD    A,2                                 ; Use special write mode.
+    LD    (MODE),A
+    LD    C,0                                 ; Set write indicator.
+    CALL    POSITN1                           ; Position the file.
+    CALL    Z,WTSEQ1                          ; And write (if no errors).
+    RET    
+;
+;**************************************************************
+;*
+;*     BDOS data storage pool.
+;*
+;**************************************************************
+;
+EMPTYFCB: defb    0E5H                         ; Empty directory segment indicator.
+WRTPRT:    defw    0                           ; Write protect status for all 16 drives.
+LOGIN:    defw    0                            ; Drive active word (1 bit per drive).
+USERDMA:defw    080H                           ; User's dma address (defaults to 80h).
+;
+;   Scratch areas from parameter block.
+;
+SCRATCH1: defw    0                            ; Relative position within dir segment for file (0-3).
+SCRATCH2: defw    0                            ; Last selected track number.
+SCRATCH3: defw    0                            ; Last selected sector number.
+;
+;   Disk storage areas from parameter block.
+;
+DIRBUF:    defw    0                           ; Address of directory buffer to use.
+DISKPB:    defw    0                           ; Contains address of disk parameter block.
+CHKVECT:defw    0                              ; Address of check vector.
+ALOCVECT: defw    0                            ; Address of allocation vector (bit map).
+;
+;   Parameter block returned from the bios.
+;
+SECTORS:defw    0                              ; Sectors per track from bios.
+BLKSHFT:defb    0                              ; Block shift.
+BLKMASK:defb    0                              ; Block mask.
+EXTMASK:defb    0                              ; Extent mask.
+DSKSIZE:defw    0                              ; Disk size from bios (number of blocks-1).
+DIRSIZE:defw    0                              ; Directory size.
+ALLOC0:    defw    0                           ; Storage for first bytes of bit map (dir space used).
+ALLOC1:    defw    0
+OFFSET:    defw    0                           ; First usable track number.
+XLATE:    defw    0                            ; Sector translation table address.
+;
+;
+CLOSEFLG: defb    0                            ; Close flag (=0ffh is extent written ok).
+RDWRTFLG: defb    0                            ; Read/write flag (0ffh=read, 0=write).
+FNDSTAT:defb    0                              ; Filename found status (0=found first entry).
+MODE:    defb    0                             ; I/o mode select (0=random, 1=sequential, 2=special random).
+EPARAM:    defb    0                           ; Storage for register (E) on entry to bdos.
+RELBLOCK: defb    0                            ; Relative position within fcb of block number written.
+COUNTER:defb    0                              ; Byte counter for directory name searches.
+SAVEFCB:defw    0,0                            ; Save space for address of fcb (for directory searches).
+BIGDISK:defb    0                              ; If =0 then disk is > 256 blocks long.
+AUTO:    defb    0                             ; If non-zero, then auto select activated.
+OLDDRV:    defb    0                           ; On auto select, storage for previous drive.
+AUTOFLAG: defb    0                            ; If non-zero, then auto select changed drives.
+SAVNXT:    defb    0                           ; Storage for next record number to access.
+SAVEXT:    defb    0                           ; Storage for extent number of file.
+SAVNREC:defw    0                              ; Storage for number of records in file.
+BLKNMBR:defw    0                              ; Block number (physical sector) used within a file or logical sect
+LOGSECT:defw    0                              ; Starting logical (128 byte) sector of block (physical sector).
+FCBPOS:    defb    0                           ; Relative position within buffer for fcb of file of interest.
+FILEPOS:defw    0                              ; Files position within directory (0 to max entries -1).
+;
+;   Disk directory buffer checksum bytes. One for each of the
+; 16 possible drives.
+;
+CKSUMTBL: defb    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+;
+;   Extra space ? Z80M: padding up to the BIOS, so the BDOS keeps its
+; size when code in it shrinks (DEL = BS above).
+;
+    defs    $FA00-CCPBASE-ASMPC,0               ; ASMPC counts from the org
+;
+;**************************************************************
+;*
+;*        B I O S   J U M P   T A B L E
+;*
+;**************************************************************
+;
+BOOT:	equ	$FA00+0						; BIOS entry (bios.z80)
+WBOOT:	equ	$FA00+3						; BIOS entry (bios.z80)
+CONST:	equ	$FA00+6						; BIOS entry (bios.z80)
+CONIN:	equ	$FA00+9						; BIOS entry (bios.z80)
+CONOUT:	equ	$FA00+12						; BIOS entry (bios.z80)
+LIST:	equ	$FA00+15						; BIOS entry (bios.z80)
+PUNCH:	equ	$FA00+18						; BIOS entry (bios.z80)
+READER:	equ	$FA00+21						; BIOS entry (bios.z80)
+HOME:	equ	$FA00+24						; BIOS entry (bios.z80)
+SELDSK:	equ	$FA00+27						; BIOS entry (bios.z80)
+SETTRK:	equ	$FA00+30						; BIOS entry (bios.z80)
+SETSEC:	equ	$FA00+33						; BIOS entry (bios.z80)
+SETDMA:	equ	$FA00+36						; BIOS entry (bios.z80)
+READ:	equ	$FA00+39						; BIOS entry (bios.z80)
+WRITE:	equ	$FA00+42						; BIOS entry (bios.z80)
+PRSTAT:	equ	$FA00+45						; BIOS entry (bios.z80)
+SECTRN:	equ	$FA00+48						; BIOS entry (bios.z80)
+;
+;*
+;******************   E N D   O F   C P / M   *****************
+;*
+

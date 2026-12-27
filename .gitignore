@@ -1,0 +1,10 @@
+# build output (firmware, Z80 side, host tests)
+build/
+# Python caches of tools/diagrams
+__pycache__/
+*.pyc
+# Atmel Studio
+.vs/
+Debug/
+Release/
+*.componentinfo.xml

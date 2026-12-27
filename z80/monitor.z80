@@ -1,0 +1,1131 @@
+; *****************************************************************************
+; *** Z80M Monitor                                                          ***
+; ***                                                                       ***
+; *** Loaded to $D000 by the controller while the Z80 is held in RESET; the ***
+; *** controller also puts JP $D000 at $0000. Console 80x24 through the     ***
+; *** I/O ports of the controller. Assembler: z88dk-z80asm.                 ***
+; ***                                                                       ***
+; *** Disks A-D are the disk images on the SD card or the NOR flash         ***
+; *** (ports $06-$0E).                                                      ***
+; *****************************************************************************
+	org $D000
+
+; === Definitions =============================================================
+con_chr_prompt:	equ '>'						; Prompt Character
+con_chr_info:	equ '*'						; Info Character
+con_chr_error:	equ '!'						; Error Character
+
+; ### Dump
+; 16 bytes per line: "XXXX: " + 16 x "hh " + " " + 16 chars = 71 columns.
+dump_bytes:		equ 16						; Bytes per Dump Line
+dump_lines:		equ 16						; Lines per Dump Command
+
+; ### IO Addresses (Z80M port table, see firmware/include/ioreq.h)
+io_console:		equ $01						; IO $01: Console In & Out ($00 = nothing)
+io_disk_sync:	equ $06						; IO $06: Disk Sync (write the buffer back)
+io_disk:		equ $08						; IO $08: Disk Read (IN, gives status) / Write (OUT)
+io_disk_sel:	equ $09						; IO $09: Disk Select 0-3
+io_disk_trk_hi:	equ $0A						; IO $0A: Track High Byte
+io_disk_trk_lo:	equ $0B						; IO $0B: Track Low Byte
+io_disk_sec_hi:	equ $0C						; IO $0C: Sector High Byte
+io_disk_sec_lo:	equ $0D						; IO $0D: Sector Low Byte
+io_disk_status:	equ $0E						; IO $0E: Disk Status (0 = ok)
+io_buf:			equ $80						; IO $80-$FF: Scratchpad (one sector)
+
+; ### Command Line
+cli_buf_size:	equ 80						; Size of CLI Buffer
+
+; *****************************************************************************
+; *** Monitor (Main Program)                                                ***
+; *****************************************************************************
+mon_start:
+	ld sp,$0000								; Stack at the top of memory
+
+	ld hl,$0000								; Dump starts at $0000
+	ld (mon_dump_addr),hl
+	xor a									; Disk A:
+	ld (mon_disk),a
+
+	call util_print_nl						; Prints Title and Help
+	ld bc,mon_title
+	call util_print_str
+	call mon_cmd_help
+
+mon_loop:									; Enter CLI Command
+	call cli_prompt
+	call cli_shrink							; Shrink CLI Buffer (Remove Whitespaces)
+	cp 0
+	jr z,mon_loop
+
+	call mon_cmd_perform					; Perform Command
+	cp 0
+	jr z,mon_loop
+
+mon_finish:									; => HALT, the controller restarts
+	call util_print_nl
+	halt
+	jr mon_finish							; (never reached: the controller resets)
+
+; *****************************************************************************
+; *** Monitor (Commands)                                                    ***
+; *****************************************************************************
+
+; ### Perform CLI Command
+; <a: Returns zero for do next prompt, or $FF for finishing Monitor!
+mon_cmd_perform:
+	push bc
+	push hl
+
+	ld hl,cli_buf							; Gets Character
+	ld a,(hl)
+	ld bc,mon_cmd_num+1						; Find Command Character
+	ld hl,mon_cmd_chars
+	cpir
+	ld bc,mon_cmd_chars+1					; Get Index Of Command
+	and a
+	sbc hl,bc
+	add hl,hl								; Calculate Jump Address from LUT
+	ld bc,mon_cmd_lut
+	add hl,bc
+	ld a,(hl)
+	inc hl
+	ld h,(hl)
+	ld l,a
+	ld bc,mon_cmd_perform_exit				; Perform Jump as Call
+	push bc
+	jp (hl)
+
+mon_cmd_perform_exit:
+	pop hl
+	pop bc
+	ret
+
+; ### [H] HELP ################################################################
+; H
+mon_cmd_help:
+	push bc
+
+	call util_print_nl
+	ld bc,mon_help
+	call util_print_str
+
+	ld a,0									; (Do Next Prompt)
+	pop bc
+	ret
+
+; ### [D] DUMP: Dump Block of Memory (256 Bytes) ##############################
+; D [XXXX]
+; > XXXX: The (optional) Address inside Memory, aligned down to 16
+mon_cmd_dump:
+	push bc
+	push de
+	push hl
+	push ix
+
+	ld a,(cli_buf_len)						; "D" or "DXXXX"
+	cp 1
+	jr z,mon_cmd_dump_list
+	cp 5
+	jr nz,mon_cmd_dump_invalid_args
+
+mon_cmd_dump_addr:							; Sets new Dump Start Address
+	ld ix,cli_buf
+	ld d,(ix+1)
+	ld e,(ix+2)
+	call util_parse_hex
+	jr c,mon_cmd_dump_invalid_args
+	ld h,a
+	ld d,(ix+3)
+	ld e,(ix+4)
+	call util_parse_hex
+	jr c,mon_cmd_dump_invalid_args
+	and $F0									; align to the line width
+	ld l,a
+	ld (mon_dump_addr),hl
+
+mon_cmd_dump_list:							; Prints the Lines of one Dump
+	ld hl,(mon_dump_addr)
+	ld b,dump_lines
+mon_cmd_dump_list_loop:
+	call util_dump
+	ld de,dump_bytes
+	add hl,de
+	djnz mon_cmd_dump_list_loop
+	ld (mon_dump_addr),hl
+	jr mon_cmd_dump_exit
+
+mon_cmd_dump_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_dump_exit:
+	ld a,0									; (Do Next Prompt)
+
+	pop ix
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; ### [M] MEMORY: Writes to Memory ############################################
+; M XXXX AA BB ...
+; > XXXX: The Address inside Memory
+; > AA: Byte at Offset #0
+; > BB: Byte at Offset #1
+; Spaces are dropped before parsing (cli_shrink), so the bytes
+; are read as digit pairs: "M 1000 1 2 3 4" writes 12 34. An odd number of
+; digits is refused before anything is written.
+mon_cmd_mem:
+	push bc
+	push de
+	push hl
+	push ix
+
+	ld a,(cli_buf_len)						; At least one byte: "MXXXXAA"
+	cp 7
+	jr c,mon_cmd_mem_invalid_args
+	sub 5									; Whole bytes only, checked before
+	and 1									; the first one is written
+	jr nz,mon_cmd_mem_invalid_args
+
+	ld ix,cli_buf							; Gets Start Address in Memory
+	ld d,(ix+1)
+	ld e,(ix+2)
+	call util_parse_hex
+	jr c,mon_cmd_mem_invalid_args
+	ld h,a
+	ld d,(ix+3)
+	ld e,(ix+4)
+	call util_parse_hex
+	jr c,mon_cmd_mem_invalid_args
+	ld l,a
+
+	ld b,6									; b = length needed for the next byte
+	ld ix,cli_buf+5
+mon_cmd_mem_loop:							; For Each Byte passed in Command...
+	ld a,(cli_buf_len)
+	cp b
+	jr c,mon_cmd_mem_done
+	ld d,(ix+0)
+	ld e,(ix+1)
+	call util_parse_hex
+	jr c,mon_cmd_mem_invalid_args
+	ld (hl),a								; Store Byte in Memory
+	inc hl
+	inc b
+	inc b
+	inc ix
+	inc ix
+	jr mon_cmd_mem_loop
+
+mon_cmd_mem_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+	jr mon_cmd_mem_exit
+
+mon_cmd_mem_done:							; Prints OK Message
+	call util_print_nl
+	ld bc,mon_str_ok
+	call util_print_str
+
+mon_cmd_mem_exit:
+	ld a,0									; (Do Next Prompt)
+
+	pop ix
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; ### [F] FILL: Fills Memory ##################################################
+; F XXXX NNNN VV
+; > XXXX: The Start Address
+; > NNNN: Number of Bytes (0 = nothing)
+; > VV: The Byte
+mon_cmd_fill:
+	push bc
+	push de
+	push hl
+	push ix
+
+	ld a,(cli_buf_len)						; Exactly "FXXXXNNNNVV"
+	cp 11
+	jr nz,mon_cmd_fill_invalid_args
+
+	ld ix,cli_buf
+	ld d,(ix+1)								; Get Start Address (hl)
+	ld e,(ix+2)
+	call util_parse_hex
+	jr c,mon_cmd_fill_invalid_args
+	ld h,a
+	ld d,(ix+3)
+	ld e,(ix+4)
+	call util_parse_hex
+	jr c,mon_cmd_fill_invalid_args
+	ld l,a
+
+	ld d,(ix+5)								; Get Count (bc)
+	ld e,(ix+6)
+	call util_parse_hex
+	jr c,mon_cmd_fill_invalid_args
+	ld b,a
+	ld d,(ix+7)
+	ld e,(ix+8)
+	call util_parse_hex
+	jr c,mon_cmd_fill_invalid_args
+	ld c,a
+
+	ld d,(ix+9)								; Get Value (Byte)
+	ld e,(ix+10)
+	call util_parse_hex
+	jr c,mon_cmd_fill_invalid_args
+	ld d,a
+
+	ld a,b									; Count 0: nothing to do (the
+	or c									; loop below would run 64K times)
+	jr z,mon_cmd_fill_done
+mon_cmd_fill_loop:							; Fill Bytes in Memory
+	ld (hl),d
+	inc hl
+	dec bc
+	ld a,b
+	or c
+	jr nz,mon_cmd_fill_loop
+	jr mon_cmd_fill_done
+
+mon_cmd_fill_invalid_args:					; Prints Error Message (Invalid Args)
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+	jr mon_cmd_fill_exit
+
+mon_cmd_fill_done:							; Prints OK Message
+	call util_print_nl
+	ld bc,mon_str_ok
+	call util_print_str
+
+mon_cmd_fill_exit:
+	ld a,0									; (Do Next Prompt)
+
+	pop ix
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; ### [I] IN: Reads a Port ####################################################
+; I PP
+; > PP: The Port; prints "PP: VV"
+mon_cmd_in:
+	push bc
+	push de
+
+	ld a,(cli_buf_len)						; Exactly "IPP"
+	cp 3
+	jr nz,mon_cmd_in_invalid_args
+
+	ld a,(cli_buf+1)						; Get Port (c)
+	ld d,a
+	ld a,(cli_buf+2)
+	ld e,a
+	call util_parse_hex
+	jr c,mon_cmd_in_invalid_args
+	ld c,a
+
+	call util_print_nl						; Prints "PP: VV"
+	call util_print_hex
+	ld a,':'
+	out (io_console),a
+	ld a,' '
+	out (io_console),a
+	in a,(c)
+	ld c,a
+	call util_print_hex
+	jr mon_cmd_in_exit
+
+mon_cmd_in_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_in_exit:
+	ld a,0									; (Do Next Prompt)
+
+	pop de
+	pop bc
+	ret
+
+; ### [O] OUT: Writes a Port ##################################################
+; O PP VV
+; > PP: The Port
+; > VV: The Byte
+mon_cmd_out:
+	push bc
+	push de
+
+	ld a,(cli_buf_len)						; Exactly "OPPVV"
+	cp 5
+	jr nz,mon_cmd_out_invalid_args
+
+	ld a,(cli_buf+1)						; Get Port (c)
+	ld d,a
+	ld a,(cli_buf+2)
+	ld e,a
+	call util_parse_hex
+	jr c,mon_cmd_out_invalid_args
+	ld c,a
+
+	ld a,(cli_buf+3)						; Get Value (a)
+	ld d,a
+	ld a,(cli_buf+4)
+	ld e,a
+	call util_parse_hex
+	jr c,mon_cmd_out_invalid_args
+	out (c),a
+
+	call util_print_nl						; Prints OK Message
+	ld bc,mon_str_ok
+	call util_print_str
+	jr mon_cmd_out_exit
+
+mon_cmd_out_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_out_exit:
+	ld a,0									; (Do Next Prompt)
+
+	pop de
+	pop bc
+	ret
+
+; ### [N] DISK: Selects the Disk #############################################
+; N [X]
+; > X: The Disk A-D; without it the current disk is shown
+mon_cmd_diskno:
+	push bc
+
+	ld a,(cli_buf_len)
+	cp 1
+	jr z,mon_cmd_diskno_show
+	cp 2
+	jr nz,mon_cmd_diskno_invalid_args
+	ld a,(cli_buf+1)						; Disk letter -> 0..3
+	call util_disk_letter
+	jr c,mon_cmd_diskno_invalid_args
+	ld (mon_disk),a
+
+mon_cmd_diskno_show:						; Prints "*Disk X"
+	call util_print_nl
+	ld bc,mon_str_disk
+	call util_print_str
+	ld a,(mon_disk)
+	add a,'A'
+	out (io_console),a
+	jr mon_cmd_diskno_exit
+
+mon_cmd_diskno_invalid_args:				; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_diskno_exit:
+	ld a,0									; (Do Next Prompt)
+	pop bc
+	ret
+
+; ### [L] LOAD: Loads Sectors into Memory #####################################
+; L XXXX TTTT SS [NN]
+; > XXXX: Memory Address, TTTT: Track (hex), SS: Sector (hex), NN: Count (1)
+mon_cmd_load:
+	push bc
+	push de
+	push hl
+
+	call mon_disk_args						; hl = address, variables set
+	jr c,mon_cmd_load_invalid_args
+
+mon_cmd_load_next:							; For each sector...
+	call mon_disk_setpos
+	in a,(io_disk)							; Read into the scratchpad, A = status
+	or a
+	jr nz,mon_cmd_load_disk_error
+	ld b,128								; Copy the scratchpad to memory
+	ld c,io_buf
+mon_cmd_load_copy:
+	in a,(c)
+	ld (hl),a
+	inc hl
+	inc c
+	djnz mon_cmd_load_copy
+	call mon_disk_step
+	ld a,(mon_disk_cnt)
+	dec a
+	ld (mon_disk_cnt),a
+	jr nz,mon_cmd_load_next
+
+	call util_print_nl						; Prints OK Message
+	ld bc,mon_str_ok
+	call util_print_str
+	jr mon_cmd_load_exit
+
+mon_cmd_load_disk_error:
+	call mon_disk_error
+	jr mon_cmd_load_exit
+
+mon_cmd_load_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_load_exit:
+	ld a,0									; (Do Next Prompt)
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; ### [S] SAVE: Saves Memory to Sectors #######################################
+; S XXXX TTTT SS [NN]
+; > XXXX: Memory Address, TTTT: Track (hex), SS: Sector (hex), NN: Count (1)
+mon_cmd_save:
+	push bc
+	push de
+	push hl
+
+	call mon_disk_args						; hl = address, variables set
+	jr c,mon_cmd_save_invalid_args
+
+mon_cmd_save_next:							; For each sector...
+	call mon_disk_setpos
+	ld b,128								; Copy memory to the scratchpad
+	ld c,io_buf
+mon_cmd_save_copy:
+	ld a,(hl)
+	out (c),a
+	inc hl
+	inc c
+	djnz mon_cmd_save_copy
+	out (io_disk),a							; Write the scratchpad
+	in a,(io_disk_status)
+	or a
+	jr nz,mon_cmd_save_disk_error
+	call mon_disk_step
+	ld a,(mon_disk_cnt)
+	dec a
+	ld (mon_disk_cnt),a
+	jr nz,mon_cmd_save_next
+
+	out (io_disk_sync),a					; Onto the card now, not in 1 s
+	in a,(io_disk_status)
+	or a
+	jr nz,mon_cmd_save_disk_error
+	call util_print_nl						; Prints OK Message
+	ld bc,mon_str_ok
+	call util_print_str
+	jr mon_cmd_save_exit
+
+mon_cmd_save_disk_error:
+	call mon_disk_error
+	jr mon_cmd_save_exit
+
+mon_cmd_save_invalid_args:					; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_save_exit:
+	ld a,0									; (Do Next Prompt)
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; ### [Y] FORMAT: Empties the Directory of a Disk #############################
+; Y X
+; > X: The Disk A-D (becomes the current disk); E5 over tracks 0-7
+mon_cmd_format:
+	push bc
+	push de
+	push hl
+
+	ld a,(cli_buf_len)
+	cp 2
+	jr nz,mon_cmd_format_invalid_args
+	ld a,(cli_buf+1)
+	call util_disk_letter
+	jr c,mon_cmd_format_invalid_args
+	ld (mon_disk),a
+
+	call util_print_nl						; Asks "Format X: (Y/N)?"
+	ld bc,mon_str_format
+	call util_print_str
+	ld a,(mon_disk)
+	add a,'A'
+	out (io_console),a
+	ld bc,mon_str_yn
+	call util_print_str
+mon_cmd_format_key:
+	in a,(io_console)
+	cp 0
+	jr z,mon_cmd_format_key
+	out (io_console),a
+	cp 'Y'
+	jr z,mon_cmd_format_go
+	cp 'y'
+	jr nz,mon_cmd_format_exit
+
+mon_cmd_format_go:
+	ld b,128								; E5 into the scratchpad
+	ld c,io_buf
+	ld a,$E5
+mon_cmd_format_fill:
+	out (c),a
+	inc c
+	djnz mon_cmd_format_fill
+	ld hl,0									; Track 0, sector 0
+	ld (mon_disk_trk),hl
+	xor a
+	ld (mon_disk_sec),a
+	ld d,0									; Tracks 0-7 = 256 sectors (d=0 counts 256)
+mon_cmd_format_next:
+	call mon_disk_setpos
+	out (io_disk),a
+	in a,(io_disk_status)
+	or a
+	jr nz,mon_cmd_format_disk_error
+	call mon_disk_step
+	dec d
+	jr nz,mon_cmd_format_next
+	out (io_disk_sync),a
+	in a,(io_disk_status)
+	or a
+	jr nz,mon_cmd_format_disk_error
+
+	call util_print_nl						; Prints OK Message
+	ld bc,mon_str_ok
+	call util_print_str
+	jr mon_cmd_format_exit
+
+mon_cmd_format_disk_error:
+	call mon_disk_error
+	jr mon_cmd_format_exit
+
+mon_cmd_format_invalid_args:				; Prints Error Message
+	call util_print_nl
+	ld bc,mon_str_err_args_invalid
+	call util_print_str
+
+mon_cmd_format_exit:
+	ld a,0									; (Do Next Prompt)
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; === Disk Helpers ============================================================
+
+; ### Parses "?XXXXTTTTSS[NN]" of L and S
+; <hl: Memory Address; mon_disk_trk/_sec/_cnt set
+; <Carry: Set on a Syntax Error (also count 0, sector >= 32)
+mon_disk_args:
+	push ix
+
+	ld a,(cli_buf_len)
+	ld b,1									; default count
+	cp 11
+	jr z,mon_disk_args_parse
+	cp 13
+	jr nz,mon_disk_args_invalid
+	ld ix,cli_buf+11						; count NN
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	or a
+	jr z,mon_disk_args_invalid
+	ld b,a
+mon_disk_args_parse:
+	ld a,b
+	ld (mon_disk_cnt),a
+	ld ix,cli_buf+1							; address
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	ld h,a
+	ld ix,cli_buf+3
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	ld l,a
+	ld ix,cli_buf+5							; track
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	ld (mon_disk_trk+1),a
+	ld ix,cli_buf+7
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	ld (mon_disk_trk),a
+	ld ix,cli_buf+9							; sector
+	call mon_disk_hex
+	jr c,mon_disk_args_invalid
+	cp 32
+	jr nc,mon_disk_args_invalid
+	ld (mon_disk_sec),a
+	and a									; (Resets Carry)
+	jr mon_disk_args_exit
+mon_disk_args_invalid:
+	scf										; (Sets Carry)
+mon_disk_args_exit:
+	pop ix
+	ret
+
+; ### Parses the two hex digits at (ix)
+; <a: The Byte, <Carry: Set on Error
+mon_disk_hex:
+	push de
+	ld d,(ix+0)
+	ld e,(ix+1)
+	call util_parse_hex
+	pop de
+	ret
+
+; ### Puts disk, track and sector of the variables on the ports
+mon_disk_setpos:
+	push af
+	ld a,(mon_disk)
+	out (io_disk_sel),a
+	ld a,(mon_disk_trk+1)
+	out (io_disk_trk_hi),a
+	ld a,(mon_disk_trk)
+	out (io_disk_trk_lo),a
+	xor a
+	out (io_disk_sec_hi),a
+	ld a,(mon_disk_sec)
+	out (io_disk_sec_lo),a
+	pop af
+	ret
+
+; ### Steps to the next sector, on into the next track
+mon_disk_step:
+	push af
+	push hl
+	ld a,(mon_disk_sec)
+	inc a
+	cp 32
+	jr c,mon_disk_step_store
+	ld hl,(mon_disk_trk)
+	inc hl
+	ld (mon_disk_trk),hl
+	xor a
+mon_disk_step_store:
+	ld (mon_disk_sec),a
+	pop hl
+	pop af
+	ret
+
+; ### Prints "!Disk Error XX" with the status in a
+mon_disk_error:
+	push af
+	push bc
+	call util_print_nl
+	ld bc,mon_str_err_disk
+	call util_print_str
+	pop bc
+	pop af
+	push bc
+	ld c,a
+	call util_print_hex
+	pop bc
+	ret
+
+; ### Disk Letter A-D / a-d -> 0-3
+; >a: The Character, <a: Disk Number, <Carry: Set if invalid
+util_disk_letter:
+	and $DF									; upper case
+	sub 'A'
+	cp 4
+	ccf										; Carry set if >= 4
+	ret
+
+; ### [X] EXIT: Exit Monitor (HALT, the controller restarts) ##################
+; X
+mon_cmd_exit:
+	ld a,$FF								; (Do Exit)
+	ret
+
+; ### (Invalid Command) #######################################################
+mon_cmd_invalid:
+	push bc
+
+	call util_print_nl						; Prints Error Message
+	ld bc,mon_str_err_cmd_invalid
+	call util_print_str
+
+	ld a,0									; (Do Next Prompt)
+	pop bc
+	ret
+
+; === Text ====================================================================
+mon_title:
+	defb "*** Z80M Monitor (C) M.Latzig ***",0
+mon_str_ok:									; OK String
+	defb con_chr_info,"OK",0
+mon_str_err_cmd_invalid:					; Error String: "Invalid Command"
+	defb con_chr_error,"Invalid Command",0
+mon_str_err_args_invalid:					; Error String: "Syntax Error"
+	defb con_chr_error,"Syntax Error",0
+mon_str_err_disk:							; Error String: "Disk Error"
+	defb con_chr_error,"Disk Error ",0
+mon_str_disk:
+	defb con_chr_info,"Disk ",0
+mon_str_format:
+	defb con_chr_info,"Format ",0
+mon_str_yn:
+	defb ": (Y/N)? ",0
+mon_help:
+	defb con_chr_info," D [XXXX]            DUMP MEM",10
+	defb con_chr_info," M XXXX AA BB ...    WRITE MEM",10
+	defb con_chr_info," F XXXX NNNN VV      FILL MEM",10
+	defb con_chr_info," N [X]               DISK A-D",10
+	defb con_chr_info," L XXXX TTTT SS [NN] LOAD SECTORS",10
+	defb con_chr_info," S XXXX TTTT SS [NN] SAVE SECTORS",10
+	defb con_chr_info," Y X                 FORMAT DISK (DIRECTORY)",10
+	defb con_chr_info," I PP                READ PORT",10
+	defb con_chr_info," O PP VV             WRITE PORT",10
+	defb con_chr_info," H                   HELP",10
+	defb con_chr_info," X                   EXIT (HALT, RESTART)",0
+
+; === Look Up Table of Commands ===============================================
+; mon_cmd_num MUST equal the number of bytes in mon_cmd_chars (two per command).
+; mon_cmd_perform searches mon_cmd_num+1 bytes, so a character that is not in
+; the table lands on index mon_cmd_num - which is exactly where mon_cmd_invalid
+; sits. Get it wrong and an unknown command jumps past the end of the table.
+mon_cmd_num:	equ 22						; Number of Command Characters
+mon_cmd_chars:
+	defb 'H','h'							; [H] HELP Command
+	defb 'D','d'							; [D] DUMP Command
+	defb 'M','m'							; [M] MEMORY Command
+	defb 'F','f'							; [F] FILL Command
+	defb 'N','n'							; [N] DISK Command
+	defb 'L','l'							; [L] LOAD Command
+	defb 'S','s'							; [S] SAVE Command
+	defb 'Y','y'							; [Y] FORMAT Command
+	defb 'I','i'							; [I] IN Command
+	defb 'O','o'							; [O] OUT Command
+	defb 'X','x'							; [X] EXIT Command
+mon_cmd_lut:
+	defw mon_cmd_help,mon_cmd_help			; [H] HELP Command
+	defw mon_cmd_dump,mon_cmd_dump			; [D] DUMP Command
+	defw mon_cmd_mem,mon_cmd_mem			; [M] MEMORY Command
+	defw mon_cmd_fill,mon_cmd_fill			; [F] FILL Command
+	defw mon_cmd_diskno,mon_cmd_diskno		; [N] DISK Command
+	defw mon_cmd_load,mon_cmd_load			; [L] LOAD Command
+	defw mon_cmd_save,mon_cmd_save			; [S] SAVE Command
+	defw mon_cmd_format,mon_cmd_format		; [Y] FORMAT Command
+	defw mon_cmd_in,mon_cmd_in				; [I] IN Command
+	defw mon_cmd_out,mon_cmd_out			; [O] OUT Command
+	defw mon_cmd_exit,mon_cmd_exit			; [X] EXIT Command
+	defw mon_cmd_invalid					; (Invalid Command)
+
+; *****************************************************************************
+; *** Command Line                                                          ***
+; *****************************************************************************
+
+; ### Prompt Command
+; <a: The Length
+cli_prompt:
+	push bc
+	push hl
+
+	call util_print_nl						; Start New Line
+	ld a,con_chr_prompt						; Print Prompt
+	out (io_console),a
+
+	ld hl,cli_buf							; Reset Buffer
+	ld b,cli_buf_size
+cli_prompt_reset_loop:
+	ld (hl),0
+	inc hl
+	djnz cli_prompt_reset_loop
+
+	ld b,0									; Start with CLI
+	ld hl,cli_buf
+cli_prompt_loop:
+	in a,(io_console)						; Get Valid Character ($00 = nothing)
+	cp $00
+	jr z,cli_prompt_loop
+	cp $80
+	jr nc,cli_prompt_loop
+; Backspace arrives as 7Fh (DEC convention, PuTTY default) or as 08h; take both.
+	cp 127									; DELETE?
+	jr z,cli_prompt_delete
+	cp 8									; BACKSPACE?
+	jr z,cli_prompt_delete
+	cp 27									; ESCAPE?
+	jr z,cli_prompt_escape
+	cp 13									; ENTER?
+	jr z,cli_prompt_exit
+	cp 10
+	jr z,cli_prompt_exit
+	cp $20
+	jr nc,cli_prompt_add
+	jr cli_prompt_loop
+
+cli_prompt_escape:							; => Exit without Command
+	ld hl,cli_buf
+	ld (hl),$00
+	ld b,0
+	jr cli_prompt_exit
+cli_prompt_delete:							; => Delete Character from CLI Buffer
+	ld a,b
+	cp $00
+	jr z,cli_prompt_loop
+	dec b
+	dec hl
+	ld (hl),$00
+	ld a,8									; BS SP BS erases on any terminal
+	out (io_console),a
+	ld a,' '
+	out (io_console),a
+	ld a,8
+	out (io_console),a
+	jr cli_prompt_loop
+cli_prompt_add:								; => Add Character to CLI Buffer
+	ld c,a
+	ld a,b
+	cp cli_buf_size-1
+	jr z,cli_prompt_loop
+	ld a,c
+	ld (hl),a
+	inc hl
+	inc b
+	out (io_console),a
+	jr cli_prompt_loop
+
+cli_prompt_exit:
+	ld a,b									; Return Length of Command Line
+	ld (cli_buf_len),a
+
+	pop hl
+	pop bc
+	ret
+
+; ### Shrink CLI Buffer (Remove whitespaces)
+; <a: The Length
+cli_shrink:
+	push bc
+	push de
+	push hl
+
+	ld hl,cli_buf
+	ld de,cli_buf
+	ld b,0
+cli_shrink_loop:
+	ld a,(hl)
+	cp $00
+	jr z,cli_shrink_done
+	cp ' '
+	jr z,cli_shrink_next
+	ld (de),a
+	inc de
+	inc b
+cli_shrink_next:
+	inc hl
+	jr cli_shrink_loop
+
+cli_shrink_done:							; Mark End
+	ld a,$00
+	ld (de),a
+	ld a,b									; Return Length of Command Line
+	ld (cli_buf_len),a
+
+	pop hl
+	pop de
+	pop bc
+	ret
+
+; *****************************************************************************
+; *** Utility                                                               ***
+; *****************************************************************************
+
+; ### Print New Line
+util_print_nl:
+	push af
+
+	ld a,13
+	out (io_console),a
+	ld a,10
+	out (io_console),a
+
+	pop af
+	ret
+
+; ### Print String (LF becomes CR LF)
+; >bc: The Address of 0-Terminated String
+util_print_str:
+	push bc
+
+util_print_str_loop:
+	ld a,(bc)
+	cp $00
+	jr z,util_print_str_exit
+	cp 10
+	jr nz,util_print_str_cont
+	call util_print_nl
+	jr util_print_str_next
+util_print_str_cont:
+	out (io_console),a
+util_print_str_next:
+	inc bc
+	jr util_print_str_loop
+
+util_print_str_exit:
+	pop bc
+	ret
+
+; ### Prints Hex Byte
+; >c: The Byte
+util_print_hex:
+	push af
+	push bc
+	push hl
+
+	ld a,c									; Print HI Nibble
+	ld b,0
+	srl c
+	srl c
+	srl c
+	srl c
+	ld hl,util_hex_code
+	add hl,bc
+	ld c,a
+	ld a,(hl)
+	out (io_console),a
+	ld a,c									; Print LO Nibble
+	and $0F
+	ld hl,util_hex_code
+	ld c,a
+	add hl,bc
+	ld a,(hl)
+	out (io_console),a
+
+	pop hl
+	pop bc
+	pop af
+	ret
+
+; ### Parse Hex Byte
+; <Carry: Reset on Success, Set on Error
+; <a: The resulting Byte
+; >d: The Char of HI Nibble
+; >e: The Char of LO Nibble
+util_parse_hex:
+	push de
+	push hl
+
+	ld a,d									; Parse HI Nibble Char
+	call util_parse_hex_nibble
+	bit 5,a
+	jr nz,util_parse_hex_invalid
+	and $0F
+	ld d,a
+	sla d
+	sla d
+	sla d
+	sla d
+	ld a,e									; Parse LO Nibble Char
+	call util_parse_hex_nibble
+	bit 5,a
+	jr nz,util_parse_hex_invalid
+	and $0F
+	or d
+	and a									; (Resets Carry)
+	jr util_parse_hex_exit
+util_parse_hex_invalid:
+	scf										; (Sets Carry)
+
+util_parse_hex_exit:
+	pop hl
+	pop de
+	ret
+
+; ### Parse Hex Nibble
+; <>a: The Char as Input, the Nibble (Bit 0-3) as Output; Bit 5 set = Error
+util_parse_hex_nibble:
+	push bc
+	push hl
+
+	ld bc,33								; Find valid Char (32 = not found)
+	ld hl,util_hex_code
+	cpir
+	ld bc,util_hex_code+1
+	and a
+	sbc hl,bc
+	ld a,l
+
+	pop hl
+	pop bc
+	ret
+
+; ### Dumps one Line of Memory: "XXXX: hh .. hh  cccccccccccccccc"
+; >hl: The Pointer
+util_dump:
+	push af
+	push bc
+	push hl
+
+	call util_print_nl						; Start New Line
+
+	ld c,h									; Print Address
+	call util_print_hex
+	ld c,l
+	call util_print_hex
+	ld a,':'
+	out (io_console),a
+
+	push hl									; Prints the Hex Bytes
+	ld b,dump_bytes
+util_dump_hex_loop:
+	ld a,' '
+	out (io_console),a
+	ld c,(hl)
+	call util_print_hex
+	inc hl
+	djnz util_dump_hex_loop
+	pop hl
+
+	ld a,' '								; Prints the Characters
+	out (io_console),a
+	out (io_console),a
+	ld b,dump_bytes
+util_dump_chr_loop:
+	ld a,(hl)
+	cp $20
+	jr c,util_dump_chr_dot
+	cp $7F
+	jr c,util_dump_chr_out
+util_dump_chr_dot:
+	ld a,'.'
+util_dump_chr_out:
+	out (io_console),a
+	inc hl
+	djnz util_dump_chr_loop
+
+	pop hl
+	pop bc
+	pop af
+	ret
+
+; === Data ====================================================================
+util_hex_code:
+	defb "0123456789ABCDEF0123456789abcdef"
+
+; === Variables (behind the image: they cost no controller flash) =============
+mon_end:
+mon_dump_addr:	equ mon_end					; Current Dump Address (2 bytes)
+cli_buf_len:	equ mon_end+2				; Current Length of the Command Line
+cli_buf:		equ mon_end+3				; CLI Buffer (cli_buf_size bytes)
+mon_disk:		equ cli_buf+cli_buf_size	; Current Disk 0-3
+mon_disk_trk:	equ mon_disk+1				; Track of L/S/Y (2 bytes)
+mon_disk_sec:	equ mon_disk+3				; Sector of L/S/Y
+mon_disk_cnt:	equ mon_disk+4				; Sectors left of L/S

@@ -1,0 +1,221 @@
+; *****************************************************************************
+; *** XS - XMODEM Send for Z80M CP/M 2.2                                    ***
+; ***                                                                       ***
+; *** XS <file> sends a file over the CP/M devices PUN: and RDR: (128-byte  ***
+; *** packets, 8-bit checksum; a receiver asking for CRC with C falls back  ***
+; *** to checksum after its retries). The IOBYTE picks the wire: TTY:/TTY:, ***
+; *** the console - then nothing is printed while a transfer runs - or      ***
+; *** UR1:/UP1:, the soft serial on JP5 - then a dot per packet on the      ***
+; *** console. Timeouts by the controller's uptime ports. Assembler:        ***
+; *** z88dk-z80asm.                                                         ***
+; ***                                                                       ***
+; *** Copyright 2017 Mats Engstrom, SmallRoomLabs. Licensed under the MIT   ***
+; *** license. Modified 2025 by Mario Latzig: BIOS READER/PUNCH. Modified   ***
+; *** 2026 for Z80M: timeouts, retries, CAN twice, silent line, the channel ***
+; *** by the IOBYTE, read errors.                                           ***
+; *****************************************************************************
+	org $0100
+
+; === Definitions =============================================================
+	include "xdefs.inc"
+
+; ### BDOS functions
+bdos_open:		equ 15						; open file (A = $FF: not found)
+bdos_read:		equ 20						; read sequential
+bdos_setdma:	equ 26						; set DMA address
+read_eof:		equ 1						; bdos_read: end of file (0 = ok, else error)
+
+; ### Packet
+pkt_ofs_blk:	equ 1						; SOH, then block number
+pkt_ofs_cpl:	equ 2						; its complement
+pkt_ofs_data:	equ 3						; 128 data bytes, then the sum
+pkt_size:		equ pkt_data+4				; SOH, block, ~block, data, sum
+
+; ### Timing
+t_reply:		equ 10						; s: ACK or NAK after a packet or EOT
+t_start:		equ 60						; s: the receiver's first NAK
+
+; *****************************************************************************
+; *** XS (Main Program)                                                     ***
+; *****************************************************************************
+xs_main:
+	call x_start
+	jp nz,x_exit
+
+	xor a
+	ld (dfcb_ex),a
+	ld (dfcb_cr),a
+	ld de,dfcb
+	ld c,bdos_open
+	call bdos
+	inc a
+	ld hl,msg_nofile
+	jp z,x_exit
+	ld de,var_packet+pkt_ofs_data			; records go straight into the packet
+	ld c,bdos_setdma
+	call bdos
+
+	ld hl,msg_go1							; the last output until the end
+	call print
+	call print_name
+	ld hl,msg_go2
+	call print
+
+	ld b,t_start							; the receiver starts with NAK
+xs_wait_start:
+	call rx_timed
+	ld hl,msg_timeout
+	jp c,x_exit
+	cp x_can
+	jr z,xs_can_start
+	cp x_nak
+	jr nz,xs_wait_start						; C (CRC) or noise: wait on
+	call purge								; NAKs queued while XS was starting
+	ld a,1
+	ld (var_pkt_no),a
+	jr xs_next
+xs_can_start:
+	push bc
+	call can_second
+	pop bc
+	jp z,xs_cancelled
+	jr xs_wait_start
+
+xs_next:									; next record into the packet
+	ld de,dfcb
+	ld c,bdos_read
+	call bdos
+	or a
+	jr z,xs_build
+	cp read_eof
+	jr z,xs_eot
+	call can_send
+	ld hl,msg_read
+	jp x_exit
+xs_build:
+	ld hl,var_packet
+	ld (hl),x_soh
+	inc hl
+	ld a,(var_pkt_no)
+	ld (hl),a
+	inc hl
+	cpl
+	ld (hl),a
+	inc hl
+	ld b,pkt_data							; 8-bit sum of the data
+	xor a
+xs_sum:
+	add a,(hl)
+	inc hl
+	djnz xs_sum
+	ld (hl),a
+	ld a,pkt_tries
+	ld (var_tries),a
+
+xs_send:									; (re)send the packet
+	ld hl,var_tries
+	ld a,(hl)
+	or a
+	jr z,xs_errors
+	dec (hl)
+	ld hl,var_packet
+	ld b,pkt_size
+xs_send_byte:
+	push bc
+	push hl
+	ld c,(hl)
+	call bios_punch
+	pop hl
+	pop bc
+	inc hl
+	djnz xs_send_byte
+xs_reply:
+	ld b,t_reply
+	call rx_timed
+	jr c,xs_send							; no answer: send again
+	cp x_ack
+	jr z,xs_acked
+	cp x_nak
+	jr z,xs_send
+	cp x_can
+	jr nz,xs_reply							; noise: wait on
+	call can_second
+	jp z,xs_cancelled
+	jr xs_reply
+xs_acked:
+	call dot
+	ld hl,var_pkt_no
+	inc (hl)
+	jr xs_next
+
+xs_eot:										; end of file: EOT until ACK
+	ld a,pkt_tries
+	ld (var_tries),a
+xs_eot_send:
+	ld hl,var_tries
+	ld a,(hl)
+	or a
+	jr z,xs_errors
+	dec (hl)
+	ld c,x_eot
+	call bios_punch
+xs_eot_reply:
+	ld b,t_reply
+	call rx_timed
+	jr c,xs_eot_send
+	cp x_ack
+	jr z,xs_sent
+	cp x_nak
+	jr z,xs_eot_send
+	cp x_can
+	jr nz,xs_eot_reply
+	call can_second
+	jp z,xs_cancelled
+	jr xs_eot_reply
+
+xs_sent:
+	ld hl,msg_sent
+	call print
+	call print_name
+	ld hl,msg_crlf
+	jp x_exit
+
+xs_errors:									; tell the receiver (CAN CAN)
+	call can_send
+	ld hl,msg_errors
+	jp x_exit
+
+xs_cancelled:								; the file was only read: nothing to close
+	ld hl,msg_cancel
+	jp x_exit
+
+; *****************************************************************************
+; *** Utilities                                                             ***
+; *****************************************************************************
+	include "xutil.inc"
+
+; === Data ====================================================================
+msg_go1:
+	defb "XS: sending ",0
+msg_go2:
+	defb " - start the XMODEM download now",chr_cr,chr_lf,0
+msg_sent:
+	defb chr_cr,chr_lf,"Sent ",0
+msg_usage:
+	defb "Usage: XS <file>",chr_cr,chr_lf,0
+msg_nofile:
+	defb "No file",chr_cr,chr_lf,0
+msg_timeout:
+	defb chr_cr,chr_lf,"No receiver - timeout",chr_cr,chr_lf,0
+msg_read:
+	defb chr_cr,chr_lf,"Read error",chr_cr,chr_lf,0
+
+; === Variables (behind the program: not in the .COM file) ====================
+xs_end:
+var_old_sp:		equ xs_end					; the CCP's stack pointer (2 bytes)
+var_t0:			equ var_old_sp+2			; rx_timed: start of the second (2 bytes)
+var_soft:		equ var_t0+2				; 0 = console, else the soft serial
+var_pkt_no:		equ var_soft+1				; block number of the packet
+var_tries:		equ var_pkt_no+1			; sends left for this packet
+var_packet:		equ var_tries+1				; SOH, block, ~block, data, sum
+stack_top:		equ var_packet+pkt_size+stack_size

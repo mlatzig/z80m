@@ -1,0 +1,30 @@
+Z80M - licence notice
+Copyright (c) 2026 Mario Latzig
+
+The project's own files - the controller firmware (firmware/), the BIOS,
+the monitor, the property, directory and terminal library, LS and FM
+(z80/ except cpm22.z80, xr.z80, xs.z80), the tools (tools/), the host tests
+(test/), the build files, the documents and the design files of the
+author's board (hardware/) - are licensed under the MIT licence in LICENSE.
+
+Exceptions, each under its own licence (details in THIRD_PARTY_NOTICES.md):
+- z80/cpm22.z80 is the CP/M 2.2 CCP and BDOS of Digital Research
+  (reconstruction by Clark A. Calkins) with Z80M's changes; it is used
+  under the statement of DRDOS, Inc. of July 2022 in LICENSE-CPM.txt.
+  firmware/include/cpm_bin.h holds its assembled image (with Z80M's
+  BIOS), so every firmware image contains it.
+- z80/xr.z80, z80/xs.z80, z80/xdefs.inc and z80/xutil.inc are derived
+  from XR/XS by Mats Engstrom (SmallRoomLabs, MIT, 2017); his copyright
+  notice is in the files and its full text in THIRD_PARTY_NOTICES.md.
+  firmware/include/xr_bin.h and xs_bin.h hold the assembled XR.COM and
+  XS.COM, so every firmware image contains them.
+- hardware/*.sch and hardware/*.brd embed EAGLE libraries: the EAGLE
+  standard libraries 74xx-eu, con-harting-ml, crystal, memory-hitachi,
+  microchip, pinhead, rcl, special, supply1, switch-omron and zilog
+  (CadSoft/Autodesk), and avr-7 ("AVR Devices", version 7 of 1 August
+  2011), a third-party library of unknown origin. These library parts are
+  not covered by the MIT licence.
+
+No third-party binaries are part of this repository: PIP, STAT, SUBMIT
+and the other CP/M programs come from the Unofficial CP/M Web Site
+(see README.md).

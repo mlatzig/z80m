@@ -1,0 +1,8 @@
+# every text file is stored and checked out with LF
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+*.pdf binary
+# EAGLE 6.5 XML design files (hardware/): LF as saved by EAGLE, stored unchanged
+*.sch text eol=lf
+*.brd text eol=lf

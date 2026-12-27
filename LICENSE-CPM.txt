@@ -1,0 +1,30 @@
+CP/M 2.2 - licence of the Digital Research material in Z80M
+============================================================
+
+Covers: z80/cpm22.z80, the CP/M 2.2 CCP and BDOS of Digital Research as
+reconstructed by Clark A. Calkins (1981), with Z80M's changes (listed in
+docs/cpm-changes.md). The DRI programs a CP/M disk needs (PIP, STAT,
+SUBMIT and others) are not part of this repository; they come under the
+same statement from the Unofficial CP/M Web Site.
+
+Source: http://www.cpm.z80.de/license.html ("License Agreement",
+updated 9 July 2022), an e-mail of Bryan Sparks, President of DRDOS, Inc.,
+of 7 July 2022:
+
+    "Let this paragraph represent a right to use, distribute, modify,
+    enhance, and otherwise make available in a nonexclusive manner CP/M
+    and its derivatives. This right comes from the company, DRDOS, Inc.'s
+    purchase of Digital Research, the company and all assets, dating back
+    to the mid-1990's. DRDOS, Inc. and I, Bryan Sparks, President of
+    DRDOS, Inc. as its representative, is the owner of CP/M and the
+    successor in interest of Digital Research assets."
+
+This statement replaces the narrower Lineo licence of 2001, which allowed
+the use only as part of the Unofficial CP/M Web Site.
+
+CP/M is a trademark of Digital Research / DRDOS, Inc. The statement above
+covers CP/M and its derivatives only, not later Digital Research products.
+
+Z80M's own changes to these files are by Mario Latzig; the MIT licence in
+LICENSE does not replace the statement above for the Digital Research
+material.
