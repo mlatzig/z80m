@@ -74,18 +74,19 @@ $(BUILD)/%.com: %.z80 xdefs.inc xutil.inc Makefile | $(BUILD)
 	$(Z80ASM) -b -l -m -O$(BUILD) -o=$@ $<
 
 # LS: zcc writes its side files (map, code image) next to the output, so it
-# builds in a directory of its own
+# builds in a directory of its own; the case of the .COM name zcc picks
+# differs between hosts (ls.COM, LS.COM), hence the glob
 $(BUILD)/ls.com: $(LS_SRC) ls/ls.h $(LIB_SRC) $(LIB_H) Makefile | $(BUILD)
 	mkdir -p $(BUILD)/ls
 	$(ZCC) $(ZFLAGS) -Ils -o $(BUILD)/ls/ls $(LS_SRC) $(LIB_SRC)
-	cp $(BUILD)/ls/ls.COM $@
+	cp $$(ls $(BUILD)/ls/*.[Cc][Oo][Mm]) $@
 	test $$(wc -c < $@) -le $(COM_MAX)
 	@echo "ls.com $$(wc -c < $@) bytes (at most $(COM_MAX))"
 
 $(BUILD)/fm.com: $(FM_SRC) fm/fm.h $(LIB_SRC) $(LIB_H) Makefile | $(BUILD)
 	mkdir -p $(BUILD)/fm
 	$(ZCC) $(ZFLAGS) -Ifm -o $(BUILD)/fm/fm $(FM_SRC) $(LIB_SRC)
-	cp $(BUILD)/fm/fm.COM $@
+	cp $$(ls $(BUILD)/fm/*.[Cc][Oo][Mm]) $@
 	test $$(wc -c < $@) -le $(COM_MAX)
 	@echo "fm.com $$(wc -c < $@) bytes (at most $(COM_MAX))"
 
